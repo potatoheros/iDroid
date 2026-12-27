@@ -25,6 +25,7 @@ jobs:
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: Apply GPU patches and check metal2vulkan-runtime tests
         run: |
+          rm -f gpu/patches/metal2vulkan/Runtime-import-Android-dma-heap-buffers-for-Mali-Sha.patch
           scripts/gpu-sources.sh reims-vgpu metal2vulkan || scripts/gpu-sources.sh save metal2vulkan
           cd work/src/metal2vulkan
           rustup toolchain install
@@ -47,6 +48,6 @@ jobs:
           name: mali-dmabuf-gpu-lib
           path: |
             build/gpu/dist/lib/libreims_vgpu.so
-            gpu/patches/metal2vulkan/Runtime-import-Android-dma-heap-buffers-for-Mali-Sha.patch
+            gpu/patches/metal2vulkan/Runtime-import-Android-dma-heap-for-Shared-pool.patch
             gpu/patches/metal2vulkan/Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
           retention-days: 7
