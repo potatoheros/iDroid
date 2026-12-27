@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:30:00 +0800
+Subject: [PATCH] Declare escaped non-coherent Shared pool blocks to rt for
+ Coherence
+
+When a pooled Shared block requires explicit Coherence cache
+maintenance (rt::Block::needs_coherence()), register it in the existing
+EscapedImport tracking when KnownBlocks::know() records it and wire
+entry.listed for RGFX_CMD_HEAP_CREATE so address-only GPU accesses
+declare the block with declare_read_block or use_heap.
+
+Add an on-device regression test covering plain blits, address-only
+reads with CPU-to-GPU readback, address-only writes, and clean drop
+after forgetting the block.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -525,9 +525,11 @@
+                                      uint64_t length);
+ 
+ // `pool_add_fd(ctx, physical_address, host_address, length, dmabuf_fd, fd_offset)`: like
+-// `pool_add`, also passing the exported `DMA_BUF` fd (`>= 0`, borrowed for the call; dup if kept)
+-// and byte offset within it. When set beside `pool_remove` without `pool_add`, the Shared pool is
+-// enabled only if the GPU exports Shared allocations as coherent, CPU-mappable `DMA_BUF` fds.
++// `pool_add`, also passing the backing `DMA_BUF` fd (`>= 0`, borrowed for the call; dup if kept)
++// and byte offset within it. When set beside `pool_remove` without `pool_add`, the Shared pool is
++// enabled only if the GPU backs Shared allocations with CPU-mappable `DMA_BUF` fds (coherent
++// Vulkan export, or aarch64 Android `/dev/dma_heap/system` import including non-coherent memory
++// types maintained by `Coherence`).
+ typedef void (*RvgGraphicsPoolAddFdFn)(void *ctx,
+                                        uint64_t physical_address,
+                                        void *host_address,
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -538,9 +538,10 @@
+     fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
+         None
+     }
+-    /// No Metal counterpart: a direct non-coherent host-pointer import backing this heap that
+-    /// needs `use_heap` cache-maintenance declarations on commits when its resources may be
+-    /// reached through raw GPU addresses. `None` for coherent imports, pool blocks, and copies.
++    /// No Metal counterpart: a direct non-coherent host-pointer import or non-coherent Shared pool
++    /// block backing this heap that needs `use_heap` / `declare_read_block` cache-maintenance
++    /// declarations on commits when its resources may be reached through raw GPU addresses.
++    /// `None` for coherent imports, coherent pool blocks, and copies.
+     fn non_coherent_import(&self) -> Option<super::command::EscapedCopy> {
+         None
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -626,8 +626,9 @@
+     /// `didModifyRange:` named and no commit that uses it took yet, its own, which go with it
+     /// (`super::copied`'s docs, "Named to a device copy"); `None` for any other.
+     pending: Option<Arc<super::copied::Pending>>,
+-    /// The direct non-coherent host-pointer import it lies over (`super::copied::EscapedImport`),
+-    /// declared to rt when a command may reach it by address. `None` for any other.
++    /// The direct non-coherent host-pointer import or non-coherent Shared pool block it lies over
++    /// (`super::copied::EscapedImport`), declared to rt when a command may reach it by address.
++    /// `None` for any other.
+     escaped_import: Option<Arc<super::copied::EscapedImport>>,
+     /// The guest's object id for it, which its release's entry in the device's history names
+     /// (`super::fault`).
+@@ -928,7 +929,8 @@
+     known: Arc<Mutex<BTreeMap<u64, rt::Block>>>,
+     /// The copy each known block that is one holds, by its block.
+     copies: Arc<Mutex<BTreeMap<rt::BlockId, Arc<super::copied::Copied>>>>,
+-    /// The direct non-coherent host-pointer import each known block that is one holds, by its block.
++    /// The direct non-coherent host-pointer import or non-coherent Shared pool block each known
++    /// block that requires cache maintenance holds, by its block.
+     imports: Arc<Mutex<BTreeMap<rt::BlockId, Arc<super::copied::EscapedImport>>>>,
+     /// The host's mapping of each live dma-buf import.
+     mapped: HostMappings,
+@@ -976,7 +978,8 @@
+     pub fn know(&self, block: rt::Block) -> Option<u64> {
+         let at = block.gpu_address?;
+         let copy = super::copied::of(block.id);
+-        let import = super::copied::import_of(block.id);
++        let import = super::copied::import_of(block.id)
++            .or_else(|| block.needs_coherence().then(|| super::copied::keep_import(&block)));
+         let id = block.id;
+         let replaced = self.known.lock().insert(at, block);
+         let old_id = replaced.as_ref().map(|old| old.id);
+@@ -1478,8 +1481,8 @@
+ 
+ /// The buffer's handle, of rt's buffer `rt` answering `options`, placed by a heap where `in_heap`,
+ /// lying over `copied` where it lies over a copy of host pages (`super::copied`) or over
+-/// `escaped_import` where it lies over a direct non-coherent host-pointer import, running
+-/// `deallocator` as it goes where given.
++/// `escaped_import` where it lies over a non-coherent host-pointer import or Shared pool block,
++/// running `deallocator` as it goes where given.
+ pub(super) fn buffer_of(
+     device: &RtObj<RtDevice>,
+     rt: rt::Buffer,
+@@ -3618,8 +3621,8 @@
+         (self.device.known_blocks()).import_again(self.rt.get()?.block())
+     }
+ 
+-    /// The copy of host pages (`super::copied`) or direct non-coherent host-pointer import
+-    /// (`super::copied::EscapedImport`) it lies over, where it lies over one.
++    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool
++    /// block (`super::copied::EscapedImport`) it lies over, where it lies over one.
+     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
+         if let Some(copied) = self.copied.as_ref() {
+             return Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy);
+@@ -9872,4 +9875,172 @@
+         // SAFETY: deallocator ran; matches `alloc_zeroed`.
+         unsafe { std::alloc::dealloc(memory, layout) };
+     }
+-}
++
++    /// A pooled `MemoryClass::Shared` block registered in `KnownBlocks` on a non-coherent device
++    /// is tracked as an `EscapedImport` so heaps and buffers placed over it are declared to rt on
++    /// address-only reads (`declare_read_block`) and possible writes (`use_heap`), preserving CPU
++    /// to GPU visibility and dropping cleanly when forgotten.
++    #[test]
++    fn an_escaped_non_coherent_pooled_heap_is_declared_to_rt_at_commit_on_vulkan() {
++        use super::super::copied::{COMMITS_CODES, DECLARATIONS_CODE, DECLARING_COMMITS_CODE};
++        use crate::core::platform::command::EscapedCopies;
++        use crate::core::platform::resource::Heap as _;
++        use crate::core::platform::types::NsRange;
++        use crate::core::platform::values::{HeapDesc, OptionSet};
++
++        let platform = RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let on = OnFault::Return;
++        let queue = device.new_command_queue().expect("a command queue");
++        let len: u64 = 0x10000;
++        let block = (device.rt())
++            .take_block(rt::MemoryClass::Shared, len)
++            .expect("a Shared pool block");
++        let block_at = (device.known_blocks())
++            .know(block.clone())
++            .expect("a taken block's address");
++        if !block.needs_coherence() {
++            assert!(super::super::copied::import_of(block.id).is_none());
++            assert!(device.known_blocks().forget(block.id).is_some());
++            return;
++        }
++        assert!(super::super::copied::import_of(block.id).is_some());
++        let mapping = block.contents.expect("Shared block mapping").as_ptr();
++        // SAFETY: mapping stays live while the block is held by `KnownBlocks` and the heap.
++        let bytes = unsafe { HostRange::new(HostPtr::from_ptr(mapping), len) };
++        let desc = HeapDesc {
++            size: len,
++            heap_type: 1,
++            options: vec![OptionSet::ResourceOptions(0)],
++            pinned_gpu_address: Some(block_at),
++            pin_block: None,
++        };
++        let heap = device
++            .new_heap_over_host_memory(bytes, &desc, None)
++            .expect("never a raise")
++            .heap
++            .expect("a heap over the Shared pool block");
++        assert!(heap.non_coherent_import().is_some());
++        assert!(heap.escaped_copy().is_some());
++        let buf = heap
++            .new_buffer_of_length(256, 0, 0)
++            .expect("never a raise")
++            .expect("a buffer in the pooled heap");
++        assert!(buf.escaped_copy().is_some());
++        let escapes = EscapedCopies::default();
++        escapes.add(&heap.non_coherent_import().expect("pooled heap escaped handle"));
++
++        let private = device
++            .new_buffer_of_length(on, 64, 0x20)
++            .expect("never a raise")
++            .expect("a private buffer");
++        let private_out = device
++            .new_buffer_of_length(on, 16, 0x20)
++            .expect("never a raise")
++            .expect("private out");
++        let readback = device
++            .new_buffer_of_length(on, 16, 0)
++            .expect("never a raise")
++            .expect("readback buffer");
++        let codes = [DECLARATIONS_CODE, DECLARING_COMMITS_CODE];
++        let maintenance = || {
++            let m = device.rt().counters().metrics();
++            (m.shared_flushed_bytes, m.shared_invalidated_bytes)
++        };
++        let before_blit = codes.map(counted);
++        let before_fill = maintenance();
++        blit_and_wait_of(
++            &queue,
++            Some(&escapes),
++            vec![BlitCmd::FillBuffer {
++                buffer: &private,
++                range: NsRange::new(0, 64),
++                value: 0x33,
++            }],
++        );
++        assert_eq!(codes.map(counted), before_blit);
++        assert_eq!(maintenance(), before_fill);
++
++        let (sum_args, argwrite) = unbound_pipelines(&device);
++        // SAFETY: `buf` is mapped Shared memory of 256 bytes.
++        unsafe {
++            let p = buf.contents().as_ptr::<u32>();
++            p.write(0x1234_0001);
++            p.add(1).write(0x0000_5678);
++        }
++        let a0 = buf.gpu_address().to_le_bytes();
++        let a1 = (buf.gpu_address() + 4).to_le_bytes();
++        let read_args = private_bytes(&device, &queue, &[a0, a1].concat());
++        let before_read = device.rt().counters().metrics();
++        let before_decl = codes.map(counted);
++        dispatch_sum_args_private(&queue, &sum_args, &read_args, &private_out, Some(&escapes));
++        let after_read = device.rt().counters().metrics();
++        assert_eq!(codes.map(counted), [before_decl[0] + 1, before_decl[1] + 1]);
++        assert!(after_read.shared_flushed_bytes - before_read.shared_flushed_bytes >= block.len);
++        assert_eq!(
++            after_read.shared_invalidated_bytes,
++            before_read.shared_invalidated_bytes
++        );
++        assert_eq!(
++            after_read.shared_coherence_failures,
++            before_read.shared_coherence_failures
++        );
++        blit_and_wait(
++            &queue,
++            vec![BlitCmd::CopyBufferToBuffer {
++                source_buffer: Some(&private_out),
++                source_offset: 0,
++                destination_buffer: Some(&readback),
++                destination_offset: 0,
++                size: 4,
++            }],
++        );
++        assert_eq!(
++            u32::from_le_bytes(read(readback.contents(), 4).try_into().unwrap()),
++            0x1234_5679
++        );
++
++        let (written_tex, write_args, write_pass) =
++            argwrite_private_setup(&platform, &device, &queue);
++        let before_metrics = device.rt().counters().metrics();
++        let before_decl = codes.map(counted);
++        let before_copied_commits = counted(COMMITS_CODES[0]);
++        draw_argwrite_private(
++            &queue,
++            &argwrite,
++            &written_tex,
++            &write_args,
++            &write_pass,
++            Some(&escapes),
++        );
++        let after_metrics = device.rt().counters().metrics();
++        assert_eq!(codes.map(counted), [before_decl[0] + 1, before_decl[1] + 1]);
++        assert_eq!(counted(COMMITS_CODES[0]), before_copied_commits);
++        assert!(after_metrics.shared_flushed_bytes - before_metrics.shared_flushed_bytes >= block.len);
++        assert!(
++            after_metrics.shared_invalidated_bytes - before_metrics.shared_invalidated_bytes
++                >= block.len
++        );
++        assert_eq!(
++            after_metrics.shared_coherence_failures,
++            before_metrics.shared_coherence_failures
++        );
++        let id = block.id;
++        drop((
++            escapes,
++            buf,
++            heap,
++            queue,
++            private,
++            private_out,
++            readback,
++            read_args,
++            written_tex,
++            write_args,
++            write_pass,
++            block,
++        ));
++        assert!(device.known_blocks().forget(id).is_some());
++        assert!(super::super::copied::import_of(id).is_none());
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -486,9 +486,10 @@
+     fresh: Option<Arc<Copied>>,
+ }
+ 
+-/// A live direct non-coherent host-pointer import (`rt::Block::is_non_coherent_import`) tracked
+-/// in [`EscapedCopies`](crate::core::platform::command::EscapedCopies). An unbound read
+-/// declares its block with `declare_read_block` for a submission flush. A possible write uses
++/// A live block requiring explicit `Coherence` cache maintenance (`rt::Block::needs_coherence`:
++/// either a direct non-coherent host-pointer import or a non-coherent `MemoryClass::Shared` pool
++/// block) tracked in [`EscapedCopies`](crate::core::platform::command::EscapedCopies). An unbound
++/// read declares its block with `declare_read_block` for a submission flush. A possible write uses
+ /// `use_heap` for a flush and completion invalidate. Neither needs CPU copy-in or merge-back.
+ pub(super) struct EscapedImport {
+     block: rt::Block,
+@@ -515,10 +516,10 @@
+     }
+ }
+ 
+-/// Live direct non-coherent host-pointer imports, by their block id.
+-static IMPORTS: Mutex<BTreeMap<rt::BlockId, ImportEntry>> = Mutex::new(BTreeMap::new());
+-
+-/// How many direct non-coherent host-pointer imports are live.
++/// Live non-coherent imported or Shared pool blocks tracked for escaped cache maintenance, by id.
++static IMPORTS: Mutex<BTreeMap<rt::BlockId, ImportEntry>> = Mutex::new(BTreeMap::new());
++
++/// How many entries live in [`IMPORTS`].
+ static LIVE_IMPORTS: AtomicUsize = AtomicUsize::new(0);
+ 
+ struct ImportEntry {
+@@ -544,7 +545,32 @@
+     drop(replaced);
+ }
+ 
+-/// The live non-coherent host-pointer import for `id`, if any.
++/// Registers a non-coherent `block` (`rt::Block::needs_coherence`) in [`IMPORTS`] without a
++/// `fresh` strong reference, returning the shared `Arc<EscapedImport>` for holders such as
++/// [`KnownBlocks`](super::buffer::KnownBlocks) to retain. Reuses any live entry for `block.id`.
++pub(super) fn keep_import(block: &rt::Block) -> Arc<EscapedImport> {
++    let id = block.id;
++    let mut imports = IMPORTS.lock();
++    if let Some(existing) = imports.get(&id).and_then(|e| e.import.upgrade()) {
++        return existing;
++    }
++    let import = Arc::new(EscapedImport {
++        block: block.clone(),
++    });
++    let entry = ImportEntry {
++        import: Arc::downgrade(&import),
++        fresh: None,
++    };
++    let replaced = imports.insert(id, entry);
++    if replaced.is_none() {
++        LIVE_IMPORTS.fetch_add(1, Ordering::Release);
++    }
++    drop(imports);
++    drop(replaced);
++    import
++}
++
++/// The live non-coherent import or Shared pool entry for `id`, if any.
+ pub(super) fn import_of(id: rt::BlockId) -> Option<Arc<EscapedImport>> {
+     if LIVE_IMPORTS.load(Ordering::Acquire) == 0 {
+         return None;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -148,8 +148,9 @@
+     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it,
+     /// or a resource of it, syncs; `None` for any other.
+     copied: Option<Arc<super::copied::Copied>>,
+-    /// The direct non-coherent host-pointer import it lies over (`super::copied::EscapedImport`),
+-    /// declared to rt when a command may reach it by address. `None` for any other.
++    /// The direct non-coherent host-pointer import or non-coherent Shared pool block it lies over
++    /// (`super::copied::EscapedImport`), declared to rt when a command may reach it by address.
++    /// `None` for any other.
+     escaped_import: Option<Arc<super::copied::EscapedImport>>,
+     /// The deallocator of a heap over the host's memory that lies in a known block, which runs
+     /// as the heap goes; `None` for any other (one over rt's import of the pages runs it from the
+@@ -633,8 +634,8 @@
+         (self.options >> 4) & 0xf
+     }
+ 
+-    /// The copy of host pages (`super::copied`) or direct non-coherent host-pointer import
+-    /// (`super::copied::EscapedImport`) it lies over, where it lies over one.
++    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool
++    /// block (`super::copied::EscapedImport`) it lies over, where it lies over one.
+     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
+         if let Some(copied) = self.copied.as_ref() {
+             return Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5997,7 +5997,13 @@
+                 match made.heap {
+                     Some(heap) => {
+                         let live = self.made_as(kind, pin, heap.gpu_address());
+-                        self.store(m.obj_id, Entry::of(ObjHandle::Heap(heap)).counted(live));
++                        let listed = heap.non_coherent_import().map(|imp| {
++                            let context = self.context_made(context_of(m.obj_id));
++                            escape::Listed::new(&context.escapes, imp)
++                        });
++                        let mut entry = Entry::of(ObjHandle::Heap(heap)).counted(live);
++                        entry.listed = listed;
++                        self.store(m.obj_id, entry);
+                         Ok(Ok(()))
+                     }
+                     None => {
+-- 
+2.47.0
