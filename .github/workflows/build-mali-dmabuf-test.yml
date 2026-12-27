@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Setup Android NDK
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -35,7 +37,7 @@ jobs:
       - name: Prepare clean overlay on tiann/iDroid main
         run: |
           set -eu
-          git fetch --depth=1 https://github.com/tiann/iDroid.git main
+          git fetch https://github.com/tiann/iDroid.git main
           BASE_SHA=$(git rev-parse FETCH_HEAD)
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
           echo "Upstream tiann/iDroid main: $BASE_SHA"
@@ -62,8 +64,8 @@ jobs:
         run: |
           set -eu
           cd "$PR_TREE"
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan || scripts/gpu-sources.sh save metal2vulkan reims-vgpu
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
-          scripts/gpu-sources.sh save metal2vulkan reims-vgpu
           cd "$PR_TREE/work/src/metal2vulkan"
           rustup toolchain install
           cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
@@ -121,6 +123,6 @@ jobs:
             -m "- Expose Block::needs_coherence(), update Shared pool/Coherence docs, and register escaped non-coherent Shared pool blocks in reims-vgpu EscapedImport tracking and RGFX_CMD_HEAP_CREATE." \
             -m "- Lay non-attachment, non-storage Shared DMA_BUF pool textures in place via DMA_BUF_EXT." \
             -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
-          python3 scripts/check-pr-hygiene.py --base "$BASE_SHA" --head HEAD
+          python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --base "$BASE_SHA" --head HEAD
           git push --force origin HEAD:refs/heads/mali-shared-dmabuf
           echo "Published mali-shared-dmabuf at $(git rev-parse HEAD)"
