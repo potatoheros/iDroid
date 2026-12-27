@@ -30,14 +30,15 @@ Advance RUNTIME_VERSION from 2719 to 2720.
 
 Upstream-Status: Pending
 ---
- crates/metal2vulkan-runtime/src/texture.rs | 131 +++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs | 123 ++++++++++++++++-----
  crates/metal2vulkan/src/cache/mod.rs       |   2 +-
- 2 files changed, 106 insertions(+), 27 deletions(-)
+ 2 files changed, 99 insertions(+), 26 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bee930ee11b4e94eeede600127158392f7a6f355..4a387e2b8b931d9f76f6cc827146f61a1d068154 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3383,19 +3383,21 @@
+@@ -3383,19 +3383,21 @@ impl Device {
              offset,
              size: span.unwrap_or(bytes),
              keep: match (laid, &named) {
@@ -72,7 +73,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
                  _ => Keep::Acquire,
              },
          });
-@@ -4375,6 +4377,13 @@
+@@ -4375,6 +4377,13 @@ fn check_over(
              {
                  Some(Laid::HostMemory { explicit: true })
              }
@@ -86,7 +87,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              _ => None,
          };
          if let Some(explicit) = explicit {
-@@ -4453,7 +4462,7 @@
+@@ -4453,7 +4462,7 @@ fn check_over(
      } else if !extent {
          // An import's linear image is asked of its external query for the handle.
          Err(match laid {
@@ -95,7 +96,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              Laid::HostMemory { .. } => OverCause::HostMemory,
              Laid::Own => OverCause::Linear,
          })
-@@ -4730,9 +4739,15 @@
+@@ -4730,9 +4739,15 @@ impl Ground {
          };
          let kind = match own {
              Some(own) => own_laid(core, own),
@@ -114,7 +115,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              None => Ok(Laid::Own),
          };
          let (range, _) = memory.range(at);
-@@ -4787,7 +4802,9 @@
+@@ -4787,7 +4802,9 @@ fn tiling_features(
  ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
      let (linear, optimal) = core.format_features(format);
      match laid {
@@ -125,7 +126,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              crate::surface::mod_linear_features(core, format).unwrap_or_default(),
              optimal,
          ),
-@@ -4795,6 +4812,18 @@
+@@ -4795,6 +4812,18 @@ fn tiling_features(
      }
  }
  
@@ -144,14 +145,12 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
  /// The largest extent of the in-place image `laid` makes of `plan` ([`check_over`]): its linear
  /// image's ([`linear_extent`]), or, for an explicit `DRM_FORMAT_MOD_LINEAR` image, the external
  /// image query's for the dma-buf's handle of that modifier's image
-@@ -4802,10 +4831,27 @@
+@@ -4802,10 +4831,27 @@ fn tiling_features(
  /// is always bound in an import of its own, dedicated to it, so an answer of dedicated only is no
  /// bar.
  fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk::Extent3D> {
 -    let (handle, dedicated_ok) = match laid {
 -        Laid::DmaBuf { explicit: true } => (vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, true),
--        Laid::HostMemory { explicit: true } => (
--            vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
 +    let (handle, tiling, required, dedicated_ok) = match laid {
 +        Laid::DmaBuf { explicit: true } => (
 +            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
@@ -159,8 +158,8 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
 +            vk::ExternalMemoryFeatureFlags::IMPORTABLE,
 +            true,
 +        ),
-+        Laid::HostMemory { explicit: true } => (
-+            vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+         Laid::HostMemory { explicit: true } => (
+             vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
 +            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
 +            vk::ExternalMemoryFeatureFlags::IMPORTABLE,
 +            false,
@@ -176,19 +175,18 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              false,
          ),
          _ => return linear_extent(core, shape, plan, laid.handle()),
-@@ -4815,9 +4861,8 @@
+@@ -4815,9 +4861,8 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
      if linear_refused(core, plan) {
          return None;
      }
 -    let tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
--    let (max, features) = imported_extent(core, shape, plan, handle, tiling)?;
+     let (max, features) = imported_extent(core, shape, plan, handle, tiling)?;
 -    (features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-+    let (max, features) = imported_extent(core, shape, plan, handle, tiling)?;
 +    (features.contains(required)
          && (dedicated_ok || !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)))
      .then_some(max)
  }
-@@ -4889,6 +4934,14 @@
+@@ -4889,6 +4934,14 @@ enum Laid {
      /// place for non-attachment, non-storage usages where the device makes no `LINEAR` image for
      /// host memory's handle ([`check_over`]); else a `LINEAR` image bound in the import.
      HostMemory { explicit: bool },
@@ -203,7 +201,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
  }
  
  /// Whether a host-memory texture's `linear_usage` is eligible for the explicit
-@@ -4905,7 +4958,9 @@
+@@ -4905,7 +4958,9 @@ impl Laid {
      fn handle(self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
          match self {
              Laid::Own => None,
@@ -214,28 +212,26 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
              Laid::HostMemory { .. } => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
          }
      }
-@@ -7244,9 +7299,13 @@
+@@ -7244,9 +7299,13 @@ fn over_bind(
      let rows = u64::from(d.height) * bytes_per_row;
      let reach = render_reach(rows, ground.length - offset);
      let dma_buf = (ground.dma_buf).filter(|_| matches!(laid, Laid::DmaBuf { explicit: true }));
 -    let restore_limit = matches!(laid, Laid::HostMemory { .. }).then_some(ground.length - offset);
--    let explicit = match laid {
--        Laid::HostMemory { explicit: true } => Explicit::InBlock,
 +    let restore_limit =
 +        matches!(laid, Laid::HostMemory { .. } | Laid::SharedDmaBuf { .. })
 +            .then_some(ground.length - offset);
-+    let explicit = match laid {
+     let explicit = match laid {
+-        Laid::HostMemory { explicit: true } => Explicit::InBlock,
 +        Laid::HostMemory { explicit: true } | Laid::SharedDmaBuf { explicit: true, .. } => {
 +            Explicit::InBlock
 +        }
          _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
      };
      OverBind {
-@@ -13579,4 +13638,18 @@
+@@ -13579,4 +13638,18 @@ mod explicit_in_block_tests {
              vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
          ));
      }
--}
 +
 +    #[test]
 +    fn shared_dmabuf_laid_uses_dmabuf_handle_and_matching_feature() {
@@ -250,8 +246,9 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
 +        assert!(shared_dmabuf_feature(true) == vk::ExternalMemoryFeatureFlags::IMPORTABLE);
 +        assert!(shared_dmabuf_feature(false) == vk::ExternalMemoryFeatureFlags::EXPORTABLE);
 +    }
-+}
+ }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 508f2f3a3d68cd3b18ab2af3106f7ebc58419999..f45e395c9cba0082271c0300f4af7217982372f0 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;

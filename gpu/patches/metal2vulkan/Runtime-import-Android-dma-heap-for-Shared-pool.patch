@@ -1,35 +1,89 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: potatoheros <potatoheros@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 20:50:00 +0800
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:30:00 +0800
 Subject: [PATCH] Runtime: import Android dma-heap for Shared pool
 
-Some Android Vulkan drivers (for example ARM Mali proprietary drivers
-such as Mali-G925-Immortalis v1.r49p1-04eac0 on Xiaomi Pad 7S Pro /
-XRing O1, Android 17) report DMA_BUF external buffers as IMPORTABLE
-only (EXP=0, IMP=1, DED=0) and select a non-coherent
-HOST_VISIBLE | HOST_CACHED memory type for MemoryClass::Shared. As a
-result, the Vulkan DMA_BUF export probe in PR #5338 does not activate
-and Shared pool buffers fall back to CPU region copies.
+On aarch64 Android drivers that advertise non-dedicated DMA_BUF_EXT
+import without coherent export support, allocate Shared pool blocks
+from /dev/dma_heap/system and import them into the probed Shared memory
+type after verifying bidirectional GPU visibility through a guest-style
+mmap alias.
 
-On aarch64 Android, when DMA_BUF export is unavailable or non-coherent
-but non-dedicated DMA_BUF import is supported, select the fallback by
-external-memory capability alone (no vendor switch): allocate Shared
-pool chunks from /dev/dma_heap/system and import a cloned fd via
-VkImportMemoryFdInfoKHR(DMA_BUF_EXT) into memory_types.shared while
-retaining the original OwnedFd for Block::dmabuf(). Restrict
-allocate_spilling to the probed memory type and release the cloned fd
-unconditionally on failure.
-
-Verify the mechanism in a startup probe that tests allocation, import,
-bufferDeviceAddress, vkMapMemory, guest-style mmap, and bidirectional
-GPU visibility (mmap writes -> vkFlush -> vkCmdCopyBuffer to staging,
-and vkCmdFillBuffer -> vkInvalidate -> mmap and vkMapMemory reads across
-0 and 32 KiB sub-ranges), retaining the copy fallback on any failure.
+Also expose Block::needs_coherence() so consumers can declare pooled
+non-coherent Shared blocks reached solely by GPU address, update the
+public Shared pool and Coherence docs for non-coherent dma-heap
+imports, retry dma-heap allocation with a fresh cloned descriptor, and
+guard failed-import fd cleanup with crate::import::identity().
 
 Advance RUNTIME_VERSION from 2718 to 2719.
 
 Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -96,9 +96,28 @@
+         })
+     }
+ 
+-    /// For a `MemoryClass::Shared` pool block on an Android device where
+-    /// [`Device::exports_shared_dmabuf`](crate::Device::exports_shared_dmabuf) is true: the
+-    /// underlying allocation's exported `dma-buf` fd and this block's byte offset within it.
++    /// Whether this block requires explicit `Coherence` cache maintenance
++    /// (`vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`) when reached through a raw
++    /// GPU address without an explicit binding: true for non-coherent host-pointer imports
++    /// (`Own::Import { vk_mapped: true }`) and for pooled `MemoryClass::Shared` blocks on a device
++    /// whose Shared memory type is not host-coherent (`core.coherence.is_some()`). Consumers that
++    /// expose its GPU address without binding it must declare the block (e.g. via
++    /// `declare_read_block` or `use_heap`) on commits that may reach it.
++    pub fn needs_coherence(&self) -> bool {
++        let Ok((core, block)) = self.held() else {
++            return false;
++        };
++        let Some(coherence) = core.coherence.as_ref() else {
++            return false;
++        };
++        crate::coherence::Range::of_block(&block.memory, 0, block.memory.len, coherence.atom)
++            .is_some()
++    }
++
++    /// For a `MemoryClass::Shared` pool block on an Android device where
++    /// [`Device::exports_shared_dmabuf`](crate::Device::exports_shared_dmabuf) is true: the
++    /// underlying allocation's exported or (on aarch64 Android) `/dev/dma_heap/system` imported
++    /// `dma-buf` fd and this block's byte offset within it.
+     #[cfg(unix)]
+     pub fn dmabuf(&self) -> Option<(Arc<std::os::fd::OwnedFd>, u64)> {
+         let (core, block) = self.held().ok()?;
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -54,14 +54,17 @@
+ //! A command buffer can thus declare a heap covering guest pages and bind a buffer in it
+ //! without paying for cache maintenance on the rest of the heap.
+ //!
+-//! Ranges are of the pool's Shared allocations, the runtime's own, and any non-coherent
+-//! host-pointer imports (`Own::Import { vk_mapped: true }`), which the runtime maps whole,
+-//! widened to whole multiples of the device's `nonCoherentAtomSize`: within a block, since a pool
+-//! block starts and ends at multiples of 64 KiB and a host-pointer import is mapped whole from 0
+-//! to its allocation size (so `Range::widened` clamps to `memory.len`). A coherent pointer import
+-//! is never mapped or flushed, and on a device that holds a [`Coherence`] the runtime imports no
+-//! dma-buf (`crate::import`), whose pages the consumer writes through its own cached mapping,
+-//! which no flush reaches.
++//! Ranges are of the pool's Shared allocations, the runtime's own (including, on aarch64 Android
++//! devices whose Shared memory type is non-coherent, pooled Shared blocks imported from
++//! `/dev/dma_heap/system` via [`Device::enable_shared_dmabuf`](crate::Device::enable_shared_dmabuf),
++//! which still require `declare_read_block` or `use_heap` when reached solely by GPU address),
++//! and any non-coherent host-pointer imports (`Own::Import { vk_mapped: true }`), which the
++//! runtime maps whole, widened to whole multiples of the device's `nonCoherentAtomSize`: within a
++//! block, since a pool block starts and ends at multiples of 64 KiB and a host-pointer import is
++//! mapped whole from 0 to its allocation size (so `Range::widened` clamps to `memory.len`). A
++//! coherent pointer import is never mapped or flushed, and on a device that holds a [`Coherence`]
++//! the runtime imports no dma-buf (`crate::import`), whose pages the consumer writes through its
++//! own cached mapping, which no flush reaches.
+ //! Each call is counted, with its bytes, in [`Metrics`](crate::Metrics)'s `shared_flushes`,
+ //! `shared_flushed_bytes`, `shared_invalidates` and `shared_invalidated_bytes`; a call that fails
+ //! in `shared_coherence_failures`. Each flush's bytes are counted once more by its [`Point`], so
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
@@ -61,10 +115,34 @@ diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-run
                  memory_types.shared,
                  shared_coherent,
              )
+@@ -1808,14 +1812,19 @@
+         self.shared.core.unified_memory
+     }
+ 
+-    /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF` fd
+-    /// (available on Android drivers that pass the startup export + `mmap` coherence probe).
++    /// Whether `MemoryClass::Shared` pool allocations can be backed by a CPU-mappable `DMA_BUF` fd
++    /// (available on Android drivers that pass the startup probe: either coherent Vulkan export or,
++    /// on aarch64 Android, non-dedicated `/dev/dma_heap/system` import verified by a bidirectional
++    /// GPU round-trip probe). On non-coherent memory types the pool blocks are maintained by
++    /// `Coherence`; consumers exposing their GPU address without binding them must declare the
++    /// block when [`Block::needs_coherence`](crate::Block::needs_coherence) is true.
+     pub fn exports_shared_dmabuf(&self) -> bool {
+         self.shared.core.exports.shared_dmabuf()
+     }
+ 
+-    /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds
+-    /// when the device supports it, returning whether Shared `DMA_BUF` export is now enabled.
++    /// Opts this device into backing `MemoryClass::Shared` pool allocations with CPU-mappable
++    /// `DMA_BUF` fds (coherent Vulkan export or, on aarch64 Android, `/dev/dma_heap/system` import)
++    /// when the device supports it, returning whether Shared `DMA_BUF` backing is now enabled.
+     pub fn enable_shared_dmabuf(&self) -> bool {
+         self.shared.core.exports.enable_shared_dmabuf()
+     }
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -96,16 +96,36 @@
+@@ -96,16 +96,39 @@
      pub memory_type: u32,
  }
  
@@ -76,7 +154,9 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +    Export(u32),
 +    /// Allocated from `/dev/dma_heap/system` and imported via
 +    /// `VkImportMemoryFdInfoKHR(DMA_BUF_EXT)` on aarch64 Android drivers that support
-+    /// non-dedicated `DMA_BUF_EXT` import and pass the bidirectional GPU coherence probe.
++    /// non-dedicated `DMA_BUF_EXT` import and pass the bidirectional GPU visibility probe
++    /// (including non-coherent Shared memory types maintained by `Coherence`, where address-only
++    /// GPU accesses require declaring the block when `Block::needs_coherence` is true).
 +    DmaHeapImport(u32),
 +}
 +
@@ -100,14 +180,15 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 -    /// directly into guest processes without CPU copy-in / merge-back.
 -    shared_dmabuf_memory_type: Option<u32>,
 +    /// When Android `MemoryClass::Shared` pool allocations can back blocks with a CPU-mappable
-+    /// `DMA_BUF` fd (verified by a startup probe), holds the mechanism and Vulkan memory type
-+    /// index so `gpu-host` / `ikernel` can map Shared pool blocks directly into guest processes
-+    /// without CPU copy-in / merge-back.
++    /// `DMA_BUF` fd (coherent Vulkan export, or aarch64 Android `/dev/dma_heap/system` import
++    /// including non-coherent memory types maintained by `Coherence`), holds the mechanism and
++    /// Vulkan memory type index so `gpu-host` / `ikernel` can map Shared pool blocks directly into
++    /// guest processes without CPU copy-in / merge-back.
 +    shared_dmabuf: Option<SharedDmaBuf>,
      /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
      /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
      /// keep the original non-exported Shared allocation behavior).
-@@ -146,6 +166,9 @@
+@@ -146,6 +169,9 @@
          physical: vk::PhysicalDevice,
          device: &ash::Device,
          extensions: &[&CStr],
@@ -117,7 +198,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
          shared_memory_type: u32,
          shared_coherent: bool,
      ) -> Exports {
-@@ -180,33 +203,69 @@
+@@ -180,33 +206,69 @@
          let fd = enabled(ash::khr::external_memory_fd::NAME)
              .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
          #[cfg(target_os = "android")]
@@ -201,7 +282,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
              shared_dmabuf_enabled: AtomicBool::new(false),
              foreign: enabled(ash::ext::queue_family_foreign::NAME),
              modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
-@@ -245,28 +304,33 @@
+@@ -245,28 +307,33 @@
          at.is_some_and(|at| self.offered[at])
      }
  
@@ -251,7 +332,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
      }
  }
  
-@@ -381,6 +445,426 @@
+@@ -381,6 +448,478 @@
      ok.then_some(mt)
  }
  
@@ -267,6 +348,22 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +/// `_IOWR('H', 0x0, struct dma_heap_allocation_data)` on Linux aarch64.
 +#[cfg(all(target_os = "android", target_arch = "aarch64"))]
 +const DMA_HEAP_IOCTL_ALLOC: libc::c_int = 0xc018_4800u32 as libc::c_int;
++
++/// Closes `raw` after a failed Vulkan fd import only if it still names the same open file
++/// (`identity` recorded before `vkAllocateMemory`), protecting against drivers that close an
++/// imported fd despite returning an error while another thread reuses the descriptor number.
++#[cfg(unix)]
++pub(crate) fn close_unimported_fd(
++    raw: std::os::fd::RawFd,
++    identity: Option<(libc::dev_t, libc::ino_t)>,
++) {
++    use std::os::fd::{FromRawFd, OwnedFd};
++    if identity.is_some() && identity == crate::import::identity(raw) {
++        // SAFETY: `raw` still names the exact open file recorded before the failed import, and
++        // no one else owns it.
++        drop(unsafe { OwnedFd::from_raw_fd(raw) });
++    }
++}
 +
 +/// Allocates a zeroed `dma-buf` fd of `len` bytes from Android's `/dev/dma_heap/system`.
 +#[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -536,7 +633,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +    shared_memory_type: u32,
 +    shared_coherent: bool,
 +) -> Option<u32> {
-+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
++    use std::os::fd::{AsRawFd, IntoRawFd};
 +    const PROBE_LEN: u64 = 64 << 10;
 +    if shared_memory_type >= mem_props.memory_type_count.min(32)
 +        || !mem_props.memory_types[shared_memory_type as usize]
@@ -579,6 +676,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +        unsafe { device.destroy_buffer(buffer, None) };
 +        return None;
 +    };
++    let identity = crate::import::identity(dup.as_raw_fd());
 +    let dup_raw = dup.into_raw_fd();
 +    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
 +        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
@@ -590,7 +688,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +        .push_next(&mut import_info)
 +        .push_next(&mut flags);
 +    let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
-+        drop(unsafe { OwnedFd::from_raw_fd(dup_raw) });
++        close_unimported_fd(dup_raw, identity);
 +        unsafe { device.destroy_buffer(buffer, None) };
 +        return None;
 +    };
@@ -673,6 +771,41 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +        let r2 = probe_flush_range(vk::DeviceMemory::null(), 32 << 10, 4096, 64 << 10, 65536);
 +        assert_eq!((r2.offset, r2.size), (0, vk::WHOLE_SIZE));
 +    }
++
++    #[cfg(unix)]
++    #[test]
++    fn close_unimported_fd_closes_same_file_and_spares_reused_fd() {
++        use super::close_unimported_fd;
++        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
++        let make_pipe = || -> (OwnedFd, OwnedFd) {
++            let mut fds = [0 as libc::c_int; 2];
++            // SAFETY: valid 2-int output array.
++            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++            // SAFETY: pipe succeeded and returned two owned fds.
++            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
++        };
++        let (r1, _w1) = make_pipe();
++        let dup1 = r1.try_clone().expect("dup1");
++        let id1 = crate::import::identity(dup1.as_raw_fd());
++        let raw1 = dup1.into_raw_fd();
++        close_unimported_fd(raw1, id1);
++        // SAFETY: checking whether `raw1` was closed.
++        assert_eq!(unsafe { libc::fcntl(raw1, libc::F_GETFD) }, -1);
++
++        let (r2, _w2) = make_pipe();
++        let (r3, _w3) = make_pipe();
++        let dup2_src = r2.try_clone().expect("dup2_src");
++        let id2 = crate::import::identity(dup2_src.as_raw_fd());
++        let raw2 = dup2_src.into_raw_fd();
++        let id3 = crate::import::identity(r3.as_raw_fd());
++        assert_ne!(id2, id3);
++        // SAFETY: simulate driver closing `raw2` and another thread reusing the number for `r3`.
++        assert_eq!(unsafe { libc::dup2(r3.as_raw_fd(), raw2) }, raw2);
++        close_unimported_fd(raw2, id2);
++        assert_eq!(crate::import::identity(raw2), id3);
++        // SAFETY: `raw2` still holds the dup of `r3` owned by this test.
++        drop(unsafe { OwnedFd::from_raw_fd(raw2) });
++    }
 +}
 +
  impl Device {
@@ -681,7 +814,75 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -4710,12 +4710,12 @@
+@@ -4761,6 +4761,67 @@
+     })
+ }
+ 
++/// Imports `fd` into `memory_type_index` for a `MemoryClass::Shared` pool allocation on aarch64
++/// Android, cloning a fresh descriptor and recording its identity for every attempt (including
++/// [`allocate_retried`]'s retry after freeing idle allocations) so a failed import never reuses a
++/// consumed fd or closes a descriptor number reused by another thread.
++///
++/// # Safety
++///
++/// `fd` is a live `dma-buf` fd of at least `alloc_size` bytes, and `memory_type_index` passed the
++/// startup import probe for `floor::BUFFER_USAGE`.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++unsafe fn allocate_dma_heap_shared(
++    core: &Core,
++    fd: &std::os::fd::OwnedFd,
++    alloc_size: u64,
++    memory_type_index: u32,
++    bytes: u64,
++    site: Option<Site>,
++) -> Result<(vk::DeviceMemory, bool), Error> {
++    use std::os::fd::{AsRawFd, IntoRawFd};
++    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
++    let max = core.max_allocations;
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    let max = core.spill_max_allocations();
++    let result = allocate_retried(core, MemoryClass::Shared, || {
++        charge_host(core, bytes)?;
++        let dup = match fd.try_clone() {
++            Ok(dup) => dup,
++            Err(error) => {
++                core.counters.fall_by(Gauge::HostBytes, bytes);
++                return Err(Error::Fd(error));
++            }
++        };
++        let identity = crate::import::identity(dup.as_raw_fd());
++        let raw = dup.into_raw_fd();
++        let mut export_flags = payload_flags();
++        let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
++            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
++            .fd(raw);
++        let allocate_info = vk::MemoryAllocateInfo::default()
++            .allocation_size(alloc_size)
++            .memory_type_index(memory_type_index)
++            .push_next(&mut export_flags)
++            .push_next(&mut import_mem);
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        let failed = core.fails_first(MemoryClass::Shared);
++        #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
++        let failed = None;
++        let made = match failed {
++            Some(error) => Err(error),
++            // SAFETY: caller contract; `raw` is a fresh dup owned by this attempt.
++            None => unsafe { allocate(&core.device, &core.counters, max, &allocate_info, site) },
++        };
++        if made.is_err() {
++            crate::export::close_unimported_fd(raw, identity);
++            core.counters.fall_by(Gauge::HostBytes, bytes);
++        }
++        made
++    });
++    result.map(|memory| (memory, false))
++}
++
+ /// Makes an allocation of `len` bytes of `class` with device addresses, its number, the
+ /// `VkBuffer` with every buffer usage that spans it and that buffer's address, mapped whole if
+ /// Shared, its free ranges all of it. Nothing of the runtime writes its bytes, and a Shared
+@@ -4788,11 +4849,12 @@
          vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(asked.buffer);
      let mut memory_at =
          vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(asked.memory);
@@ -690,22 +891,19 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 -    } else {
 -        None
 -    };
--    let export_dmabuf = export_dmabuf_mt.is_some();
 +    let shared_dmabuf = if class == MemoryClass::Shared && replay.is_none() {
 +        core.exports.shared_dmabuf_mode()
 +    } else {
 +        None
 +    };
-+    let export_dmabuf = shared_dmabuf.is_some();
++    let export_dmabuf_mt = shared_dmabuf.map(crate::export::SharedDmaBuf::memory_type);
+     let export_dmabuf = export_dmabuf_mt.is_some();
      let (create, allocate) = match core.capture_replay.is_ok() && !export_dmabuf {
          true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
-         false => Default::default(),
-@@ -4744,26 +4744,87 @@
-     let mut flags = vk::MemoryAllocateFlagsInfo::default()
-         .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
+@@ -4824,24 +4886,63 @@
      let mut export_flags = payload_flags();
--    let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
--    let bits = requirements.memory_type_bits;
+     let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
+     let bits = requirements.memory_type_bits;
 -    // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
 -    // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
 -    let alloc_result = if export_dmabuf {
@@ -724,10 +922,6 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 -            allocate_info = allocate_info.push_next(&mut memory_at);
 -        }
 -        unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) }
-+    let memory_type_index = shared_dmabuf
-+        .map(crate::export::SharedDmaBuf::memory_type)
-+        .unwrap_or_else(|| core.memory_type(class));
-+    let bits = requirements.memory_type_bits;
 +    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 +    let mut imported_dmabuf: Option<std::os::fd::OwnedFd> = None;
 +    // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
@@ -744,46 +938,26 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 +        Some(crate::export::SharedDmaBuf::DmaHeapImport(_)) => {
 +            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 +            {
-+                use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 +                let alloc_size = requirements.size.max(len);
 +                match crate::export::alloc_dma_heap_fd(alloc_size) {
-+                    Ok(fd) => match fd.try_clone().map_err(Error::Fd) {
-+                        Ok(dup) => {
-+                            let raw = dup.into_raw_fd();
-+                            let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
-+                                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-+                                .fd(raw);
-+                            let allocate_info = vk::MemoryAllocateInfo::default()
-+                                .allocation_size(alloc_size)
-+                                .memory_type_index(memory_type_index)
-+                                .push_next(&mut export_flags)
-+                                .push_next(&mut import_mem);
-+                            // Restrict `bits` to the probed `memory_type_index` so `allocate_spilling`
-+                            // accounts for host charge / allocation limits without retrying `import_mem`
-+                            // on an untested memory type.
-+                            match unsafe {
-+                                allocate_spilling(
-+                                    core,
-+                                    class,
-+                                    1u32 << memory_type_index,
-+                                    &allocate_info,
-+                                    len,
-+                                    site,
-+                                )
-+                            } {
-+                                Ok(made) => {
-+                                    imported_dmabuf = Some(fd);
-+                                    Ok(made)
-+                                }
-+                                Err(error) => {
-+                                    // SAFETY: Vulkan only takes ownership of `raw` on `VK_SUCCESS`.
-+                                    drop(unsafe { OwnedFd::from_raw_fd(raw) });
-+                                    Err(error)
-+                                }
++                    Ok(fd) => {
++                        match unsafe {
++                            allocate_dma_heap_shared(
++                                core,
++                                &fd,
++                                alloc_size,
++                                memory_type_index,
++                                len,
++                                site,
++                            )
++                        } {
++                            Ok(made) => {
++                                imported_dmabuf = Some(fd);
++                                Ok(made)
 +                            }
++                            Err(error) => Err(error),
 +                        }
-+                        Err(error) => Err(error),
-+                    },
++                    }
 +                    Err(error) => Err(error),
 +                }
 +            }
@@ -808,7 +982,7 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
      };
      let (memory, spilled) = match alloc_result {
          Ok(made) => made,
-@@ -4876,14 +4937,22 @@
+@@ -4954,14 +5055,22 @@
          }
          #[cfg(unix)]
          if export_dmabuf {
@@ -851,3 +1025,5 @@ diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cach
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.47.0
