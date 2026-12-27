@@ -79,7 +79,7 @@ jobs:
             libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev \
             libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev >/dev/null
           cargo check -p reims-vgpu-vulkan --tests
-          cargo check -p reims-vgpu --tests
+          cargo check -p reims-vgpu --tests --features testkit
       - name: Build Android arm64 libreims_vgpu.so
         run: |
           set -eu
