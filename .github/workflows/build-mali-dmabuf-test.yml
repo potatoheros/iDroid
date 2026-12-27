@@ -29,6 +29,7 @@ jobs:
           cd work/src/metal2vulkan
           rustup toolchain install
           cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
+          cargo test -p metal2vulkan-runtime --lib explicit_in_block_tests
           cargo check -p metal2vulkan-runtime --tests
       - name: Build Android arm64 libreims_vgpu.so
         run: |
@@ -47,4 +48,5 @@ jobs:
           path: |
             build/gpu/dist/lib/libreims_vgpu.so
             gpu/patches/metal2vulkan/Runtime-import-Android-dma-heap-buffers-for-Mali-Sha.patch
+            gpu/patches/metal2vulkan/Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
           retention-days: 7
