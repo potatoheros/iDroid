@@ -142,11 +142,12 @@ diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-run
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -96,16 +96,39 @@
+@@ -96,16 +96,40 @@
      pub memory_type: u32,
  }
  
 +/// How Android `MemoryClass::Shared` pool allocations obtain a CPU-mappable `DMA_BUF` fd.
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(crate) enum SharedDmaBuf {
 +    /// Allocated by Vulkan with `VkExportMemoryAllocateInfo(DMA_BUF_EXT)` and exported via
@@ -188,7 +189,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
      /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
      /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
      /// keep the original non-exported Shared allocation behavior).
-@@ -146,6 +169,9 @@
+@@ -146,6 +170,9 @@
          physical: vk::PhysicalDevice,
          device: &ash::Device,
          extensions: &[&CStr],
@@ -198,7 +199,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
          shared_memory_type: u32,
          shared_coherent: bool,
      ) -> Exports {
-@@ -180,33 +206,69 @@
+@@ -180,33 +207,69 @@
          let fd = enabled(ash::khr::external_memory_fd::NAME)
              .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
          #[cfg(target_os = "android")]
@@ -282,7 +283,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
              shared_dmabuf_enabled: AtomicBool::new(false),
              foreign: enabled(ash::ext::queue_family_foreign::NAME),
              modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
-@@ -245,28 +307,33 @@
+@@ -245,28 +308,33 @@
          at.is_some_and(|at| self.offered[at])
      }
  
@@ -332,7 +333,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
      }
  }
  
-@@ -381,6 +448,478 @@
+@@ -381,6 +449,478 @@
      ok.then_some(mt)
  }
  
@@ -352,7 +353,7 @@ diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-run
 +/// Closes `raw` after a failed Vulkan fd import only if it still names the same open file
 +/// (`identity` recorded before `vkAllocateMemory`), protecting against drivers that close an
 +/// imported fd despite returning an error while another thread reuses the descriptor number.
-+#[cfg(unix)]
++#[cfg(all(unix, any(test, all(target_os = "android", target_arch = "aarch64"))))]
 +pub(crate) fn close_unimported_fd(
 +    raw: std::os::fd::RawFd,
 +    identity: Option<(libc::dev_t, libc::ino_t)>,
