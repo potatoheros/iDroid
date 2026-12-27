@@ -25,7 +25,7 @@ jobs:
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: Apply GPU patches and check metal2vulkan-runtime tests
         run: |
-          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan || scripts/gpu-sources.sh save metal2vulkan
           cd work/src/metal2vulkan
           rustup toolchain install
           cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
