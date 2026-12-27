@@ -231,7 +231,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
          _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
      };
      OverBind {
-@@ -13579,4 +13638,24 @@
+@@ -13579,4 +13638,18 @@
              vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
          ));
      }
@@ -239,22 +239,16 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
 +
 +    #[test]
 +    fn shared_dmabuf_laid_uses_dmabuf_handle_and_matching_feature() {
-+        assert_eq!(
++        assert!(
 +            Laid::SharedDmaBuf {
 +                imported: true,
 +                explicit: true,
 +            }
-+            .handle(),
-+            Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
++            .handle()
++                == Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
 +        );
-+        assert_eq!(
-+            shared_dmabuf_feature(true),
-+            vk::ExternalMemoryFeatureFlags::IMPORTABLE
-+        );
-+        assert_eq!(
-+            shared_dmabuf_feature(false),
-+            vk::ExternalMemoryFeatureFlags::EXPORTABLE
-+        );
++        assert!(shared_dmabuf_feature(true) == vk::ExternalMemoryFeatureFlags::IMPORTABLE);
++        assert!(shared_dmabuf_feature(false) == vk::ExternalMemoryFeatureFlags::EXPORTABLE);
 +    }
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
