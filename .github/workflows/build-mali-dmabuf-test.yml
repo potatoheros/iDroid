@@ -73,6 +73,7 @@ jobs:
           cargo check -p metal2vulkan-runtime --tests
           cd "$PR_TREE/work/src/reims-vgpu"
           rustup toolchain install
+          sudo apt-get update -qq && sudo apt-get install -y -qq libx11-dev libxext-dev >/dev/null
           cargo check -p reims-vgpu-vulkan --tests
           cargo check -p reims-vgpu --tests
       - name: Build Android arm64 libreims_vgpu.so
