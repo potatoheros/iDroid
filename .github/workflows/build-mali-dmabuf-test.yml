@@ -1,0 +1,50 @@
+name: Build Mali DMA-BUF Test GPU Lib
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  build-gpu-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Android NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Apply GPU patches and check metal2vulkan-runtime tests
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          cd work/src/metal2vulkan
+          rustup toolchain install
+          cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
+          cargo check -p metal2vulkan-runtime --tests
+      - name: Build Android arm64 libreims_vgpu.so
+        run: |
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          cd "$GITHUB_WORKSPACE"
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so
+          scripts/gpu-sources.sh save metal2vulkan
+          ls -lh build/gpu/dist/lib/libreims_vgpu.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mali-dmabuf-gpu-lib
+          path: |
+            build/gpu/dist/lib/libreims_vgpu.so
+            gpu/patches/metal2vulkan/Runtime-import-Android-dma-heap-buffers-for-Mali-Sha.patch
+          retention-days: 7
