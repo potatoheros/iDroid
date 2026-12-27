@@ -98,3 +98,4 @@ Runtime-persist-and-pre-warm-observed-line-and-point.patch
 Runtime-skip-m2v-form-helper-thread-when-pipeline-cr.patch
 Runtime-raise-Private-pool-unit-to-32-MiB-and-widen-.patch
 Runtime-import-Android-dma-heap-buffers-for-Mali-Sha.patch
+Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
