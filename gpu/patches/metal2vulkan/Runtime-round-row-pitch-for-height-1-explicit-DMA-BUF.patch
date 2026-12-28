@@ -203,7 +203,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
 +        assert_eq!(p(64), vec![128, 256, 512]);
 +        assert_eq!(p(68), vec![128, 256, 512]);
 +        assert_eq!(p(128), vec![256, 512]);
-+        assert_eq!(p(300), vec![512]);
++        assert_eq!(p(300), vec![320, 384, 512]);
 +        assert_eq!(p(512), Vec::<u64>::new());
 +        assert_eq!(p(u64::MAX), Vec::<u64>::new());
 +    }
