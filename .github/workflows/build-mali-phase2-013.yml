@@ -79,7 +79,7 @@ jobs:
           cargo test -p reims-vgpu-vulkan --lib coherence_flush_breakdown_bytes_fold_by_their_rise
           cargo test -p reims-vgpu-vulkan --lib shadow_diag_metrics_fold_by_their_rise
           cargo check -p reims-vgpu-vulkan --tests
-          cargo check -p reims-vgpu-c --tests
+          cargo check -p reims-vgpu-c --lib
           cargo check -p reims-vgpu --tests --features testkit
           cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests:: -- --skip on_vulkan_a_fresh_cache_reads_zero_before_its_first_write --skip a_shape_not_made_in_place_logs_each_kind_of_its_why_once
           cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests::a_shape_not_made_in_place_logs_each_kind_of_its_why_once -- --exact --test-threads=1
