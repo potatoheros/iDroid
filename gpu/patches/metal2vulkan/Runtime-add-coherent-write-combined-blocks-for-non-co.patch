@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:30:00 +0800
+Subject: [PATCH] Runtime: add coherent write-combined blocks for non-coherent staging
+
+Expose Device::take_write_combined_block(len) for CPU-write-only,
+GPU-read staging buffers (MTLResourceCPUCacheModeWriteCombined). On
+devices whose Shared memory type is non-coherent, allocate a dedicated
+host-mapped block from the HOST_COHERENT ring memory type (Own::WriteCombined)
+so writes skip vkFlushMappedMemoryRanges and Coherence tracking. Fall
+back to take_block(MemoryClass::Shared, len) when Shared is already
+coherent or the ring type cannot back a general buffer.
+
+Advance RUNTIME_VERSION from 2721 to 2722.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2242,6 +2242,26 @@
+         Ok(Block::claim(core, info, block))
+     }
+ 
++    /// Allocates a host-mapped, host-coherent block for CPU-write-only, GPU-read staging
++    /// (`MTLResourceCPUCacheModeWriteCombined`). On devices whose `Shared` memory type is
++    /// non-coherent, allocates from the `HOST_COHERENT` `ring` memory type so writes need
++    /// no `vkFlushMappedMemoryRanges`; falls back to [`Self::take_block`] (`Shared`) when
++    /// `Shared` is already coherent or `ring` cannot back a general buffer.
++    pub fn take_write_combined_block(&self, len: u64) -> Result<Block, Error> {
++        let core = &self.shared.core;
++        if core.closed() {
++            return Err(Error::Quiesced);
++        }
++        if core.coherence.is_some() {
++            if let Some(memory) = memory::write_combined(core, len)? {
++                let info = memory.info();
++                let block = memory::Block::new(memory, Arc::clone(core));
++                return Ok(Block::claim(core, info, block));
++            }
++        }
++        self.take_block(MemoryClass::Shared, len)
++    }
++
+     /// No Metal counterpart: stops the runtime's threads and its GPU work, for a process that must
+     /// end while a handle of the device is still out. True once the GPU went idle and every thread
+     /// ended within `timeout`; false where the timeout passed first, or the call ran in a handler
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -686,6 +686,9 @@
+     /// One dma-buf's import under such a buffer: memory and no buffer.
+     #[cfg(unix)]
+     Chunk,
++    /// A dedicated host-coherent `ring`-type block for CPU-write-only staging on devices
++    /// whose `Shared` memory type is non-coherent ([`write_combined`]).
++    WriteCombined { bytes: u64 },
+ }
+ 
+ /// A sparse buffer that dma-bufs' imports are bound into ([`crate::import::Sparse`]).
+@@ -767,6 +770,7 @@
+             Some(Own::Import { bytes, .. }) => bytes,
+             #[cfg(unix)]
+             Some(Own::Sparse { bytes, .. }) => bytes,
++            Some(Own::WriteCombined { bytes }) => bytes,
+             _ => self.len,
+         }
+     }
+@@ -1028,6 +1032,7 @@
+         Some(Own::Sparse { .. }) => RangeKind::Sparse,
+         #[cfg(unix)]
+         Some(Own::Chunk) => return,
++        Some(Own::WriteCombined { .. }) => return,
+     };
+     (core.spans).made(memory.buffer, memory.address, memory.len, kind);
+ }
+@@ -5789,10 +5794,12 @@
+     }
+     if matches!(
+         memory.own,
+-        Some(Own::Import {
+-            vk_mapped: true,
+-            ..
+-        })
++        Some(
++            Own::Import {
++                vk_mapped: true,
++                ..
++            } | Own::WriteCombined { .. }
++        )
+     ) {
+         // SAFETY: mapped for coherence in `import` and no GPU work uses the allocation.
+         unsafe { core.device.unmap_memory(memory.memory) };
+@@ -5810,6 +5817,7 @@
+             #[cfg(unix)]
+             core.counters.surface_import_freed(memory.len);
+         }
++        Some(Own::WriteCombined { .. }) => {}
+         _ => core.counters.import_freed(memory.bytes()),
+     }
+     if let Some(release) = release {
+@@ -6228,3 +6236,98 @@
+         assert_eq!(pool.lock().inline_short, 0);
+     }
+ }
++
++/// Allocates a host-mapped, host-coherent block from `core.memory_types.ring` for CPU-write-only,
++/// GPU-read staging on devices whose `Shared` type is non-coherent. Returns `Ok(None)` if the
++/// `ring` type cannot back a general buffer so the caller falls back to `MemoryClass::Shared`.
++pub(crate) fn write_combined(core: &Core, len: u64) -> Result<Option<Memory>, Error> {
++    let index = core.memory_types.ring;
++    if index == core.memory_types.shared {
++        return Ok(None);
++    }
++    let device = &core.device;
++    let len = round(len, GRANULE, core.max_block_len)?;
++    let info = vk::BufferCreateInfo::default()
++        .size(len)
++        .usage(floor::BUFFER_USAGE)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    // SAFETY: `len` is bounded by `maxBufferSize` (`round`).
++    let buffer =
++        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
++    let destroy = || {
++        // SAFETY: nothing uses the buffer.
++        unsafe { device.destroy_buffer(buffer, None) }
++    };
++    // SAFETY: `buffer` is live.
++    let needs = unsafe { device.get_buffer_memory_requirements(buffer) };
++    if needs.memory_type_bits & (1 << index) == 0 {
++        destroy();
++        return Ok(None);
++    }
++    let mut flags = payload_flags();
++    let alloc = vk::MemoryAllocateInfo::default()
++        .allocation_size(needs.size)
++        .memory_type_index(index)
++        .push_next(&mut flags);
++    // SAFETY: `needs.size` and `index` satisfy the buffer's requirements.
++    let memory = match unsafe { allocate(device, &core.counters, core.max_allocations, &alloc, None) } {
++        Ok(memory) => memory,
++        Err(error) => {
++            destroy();
++            return Err(error);
++        }
++    };
++    let undo = |error: Error| {
++        // SAFETY: nothing uses the buffer or memory.
++        unsafe {
++            device.destroy_buffer(buffer, None);
++            device.free_memory(memory, None);
++        }
++        core.counters.fall(Gauge::Blocks);
++        error
++    };
++    // SAFETY: `memory` matches `buffer`'s requirements and is dedicated to it.
++    if let Err(result) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
++        return Err(undo(Error::Vulkan {
++            call: "vkBindBufferMemory",
++            result,
++        }));
++    }
++    // SAFETY: `ring` memory is `HOST_VISIBLE` and unmapped; `len` covers the allocation.
++    let ptr = match unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
++        Ok(ptr) => ptr,
++        Err(result) => {
++            return Err(undo(Error::Vulkan {
++                call: "vkMapMemory",
++                result,
++            }));
++        }
++    };
++    let Some(mapping) = std::ptr::NonNull::new(ptr.cast::<u8>()).map(Mapping) else {
++        // SAFETY: mapped just above and nothing uses it yet.
++        unsafe { device.unmap_memory(memory) };
++        return Err(undo(Error::Limit(Limit::AllocationNotMapped {
++            class: MemoryClass::Shared,
++            len,
++        })));
++    };
++    // SAFETY: `buffer` has device-address usage and is bound.
++    let address = unsafe { address_of(core, buffer) };
++    let (id, allocation) = core.pool.own_numbers();
++    Ok(Some(Memory {
++        id,
++        class: MemoryClass::Shared,
++        len,
++        allocation,
++        memory,
++        base: 0,
++        buffer,
++        address,
++        mapping: Some(mapping),
++        device_local: core.device_local & (1 << index) != 0,
++        memory_type: index,
++        exported_dmabuf: false,
++        spilled: false,
++        own: Some(Own::WriteCombined { bytes: needs.size }),
++    }))
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4683,6 +4683,7 @@
+         // (VUID-vkBindImageMemory-memory-10926).
+         Own::Export { .. } => Err(OverCause::Dedicated),
+         Own::Surface { .. } => Err(OverCause::Surface),
++        Own::WriteCombined { .. } => Ok(Laid::Own),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2721;
++pub const RUNTIME_VERSION: u32 = 2722;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.45.0
