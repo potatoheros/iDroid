@@ -97,11 +97,13 @@ jobs:
           OUT="$GITHUB_WORKSPACE/out_p2_artifacts"
           rm -rf "$OUT" && mkdir -p "$OUT"
           cp "$PR_TREE/build/gpu/dist/lib/libreims_vgpu.so" "$OUT/"
-          for p in "$P3_M2V" "$P4_M2V"; do
+          for p in $(tail -n 2 "$PR_TREE/gpu/patches/metal2vulkan/series"); do
             cp "$PR_TREE/gpu/patches/metal2vulkan/$p" "$OUT/"
           done
           cp "$PR_TREE/gpu/patches/metal2vulkan/series" "$OUT/metal2vulkan.series"
-          cp "$PR_TREE/gpu/patches/reims-vgpu/$P2_RVG" "$OUT/"
+          for p in $(tail -n 1 "$PR_TREE/gpu/patches/reims-vgpu/series"); do
+            cp "$PR_TREE/gpu/patches/reims-vgpu/$p" "$OUT/"
+          done
           cp "$PR_TREE/gpu/patches/reims-vgpu/series" "$OUT/reims-vgpu.series"
       - uses: actions/upload-artifact@v4
         with:
