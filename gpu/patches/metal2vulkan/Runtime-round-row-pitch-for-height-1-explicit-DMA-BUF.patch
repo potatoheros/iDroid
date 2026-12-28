@@ -71,7 +71,7 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
 +    handle: vk::ExternalMemoryHandleTypeFlags,
 +    bind: Bind,
 +) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
-+    let mut try_once = |b: Bind| -> Result<(vk::Image, vk::SubresourceLayout), (Unmade, bool)> {
++    let try_once = |b: Bind| -> Result<(vk::Image, vk::SubresourceLayout), (Unmade, bool)> {
 +        let mut ext = vk::ExternalMemoryImageCreateInfo::default();
 +        let planes = explicit_planes(b);
 +        let mut exp = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
@@ -116,20 +116,24 @@ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-ru
      let asked = explicit_planes(bind);
      if let Bind::InPlace {
          explicit: Explicit::DmaBuf(_),
-@@ -6972,10 +7031,12 @@
+@@ -6972,20 +7031,22 @@
      // SAFETY: the caller's contract.
      let made = unsafe { core.device.create_image(info, None) };
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-+    let mut simulated_refusal = false;
-     let made = match made {
+-    let made = match made {
++    let (made, simulated_refusal) = match made {
          Ok(image) if (core.plane_layout_refused).load(std::sync::atomic::Ordering::Relaxed) => {
              // SAFETY: nothing else holds the image, which is bound to nothing.
              unsafe { core.device.destroy_image(image, None) };
-+            simulated_refusal = true;
-             Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
-         }
-         made => made,
-@@ -6983,9 +7044,9 @@
+-            Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+-        }
+-        made => made,
++            (Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT), true)
++        }
++        made => (made, false),
+     };
++    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
++    let simulated_refusal = false;
      let image = match made {
          Ok(image) => image,
          Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) => {
