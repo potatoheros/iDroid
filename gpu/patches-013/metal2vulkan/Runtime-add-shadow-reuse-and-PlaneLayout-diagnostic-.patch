@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:45:00 +0800
+Subject: [PATCH] Runtime: add shadow reuse and PlaneLayout diagnostic counters
+
+Add ShadowCleanSkips, ShadowCopySingleMip, and ShadowCopyMultiMip metrics,
+and log up to 16 distinct OverCause::PlaneLayout fallback shapes once each.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   | 26 ++++++++++++++++++-
+ .../src/render_encoder.rs                     | 17 +++++++++++-
+ crates/metal2vulkan-runtime/src/shadow.rs     | 10 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 25 ++++++++++++++++++
+ 4 files changed, 76 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f675642084cf3dfa 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -524,10 +524,16 @@ pub(crate) enum Metric {
+     TexturesCopiedOverGone2To10,
+     /// [`Metrics::textures_copied_over_gone_copied_over_10`].
+     TexturesCopiedOverGoneOver10,
++    /// [`Metrics::shadow_clean_skips`].
++    ShadowCleanSkips,
++    /// [`Metrics::shadow_copy_single_mip`].
++    ShadowCopySingleMip,
++    /// [`Metrics::shadow_copy_multi_mip`].
++    ShadowCopyMultiMip,
+ }
+ 
+ /// The number of [`Metric`]s.
+-const METRICS: usize = Metric::TexturesCopiedOverGoneOver10 as usize + 1;
++const METRICS: usize = Metric::ShadowCopyMultiMip as usize + 1;
+ 
+ /// Every [`Metric`], in its order: each at its own index.
+ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -667,6 +673,9 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::TexturesCopiedOverGoneAtMostOnce,
+     Metric::TexturesCopiedOverGone2To10,
+     Metric::TexturesCopiedOverGoneOver10,
++    Metric::ShadowCleanSkips,
++    Metric::ShadowCopySingleMip,
++    Metric::ShadowCopyMultiMip,
+ ];
+ 
+ // Each metric of the order is at its own index.
+@@ -1445,6 +1454,9 @@ struct Atomics {
+     textures_copied_over_gone_at_most_once: AtomicU64,
+     textures_copied_over_gone_2_to_10: AtomicU64,
+     textures_copied_over_gone_over_10: AtomicU64,
++    shadow_clean_skips: AtomicU64,
++    shadow_copy_single_mip: AtomicU64,
++    shadow_copy_multi_mip: AtomicU64,
+     tiled_fills: AtomicU64,
+     tiled_fill_bytes: AtomicU64,
+     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
+@@ -1772,6 +1784,9 @@ impl Counters {
+             Metric::TexturesCopiedOverGoneAtMostOnce => &a.textures_copied_over_gone_at_most_once,
+             Metric::TexturesCopiedOverGone2To10 => &a.textures_copied_over_gone_2_to_10,
+             Metric::TexturesCopiedOverGoneOver10 => &a.textures_copied_over_gone_over_10,
++            Metric::ShadowCleanSkips => &a.shadow_clean_skips,
++            Metric::ShadowCopySingleMip => &a.shadow_copy_single_mip,
++            Metric::ShadowCopyMultiMip => &a.shadow_copy_multi_mip,
+         }
+     }
+ 
+@@ -3390,6 +3405,9 @@ impl Counters {
+             textures_copied_over_gone_copied_over_10: a
+                 .textures_copied_over_gone_over_10
+                 .load(Relaxed),
++            shadow_clean_skips: a.shadow_clean_skips.load(Relaxed),
++            shadow_copy_single_mip: a.shadow_copy_single_mip.load(Relaxed),
++            shadow_copy_multi_mip: a.shadow_copy_multi_mip.load(Relaxed),
+             tiled_fills: a.tiled_fills.load(Relaxed),
+             tiled_fill_bytes: a.tiled_fill_bytes.load(Relaxed),
+             takes: part(Part::Take),
+@@ -4721,6 +4739,12 @@ pub struct Metrics {
+     /// [`textures_copied_over_gone_copied_at_most_once`]:
+     ///     Self::textures_copied_over_gone_copied_at_most_once
+     pub textures_copied_over_gone_copied_over_10: u64,
++    /// Shadow reads satisfied by cross-pass clean tracking without a copy.
++    pub shadow_clean_skips: u64,
++    /// Shadow copies executed for single-mip attachments.
++    pub shadow_copy_single_mip: u64,
++    /// Shadow copies executed for multi-mip attachments.
++    pub shadow_copy_multi_mip: u64,
+     /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
+     pub over_copy_bytes: u64,
+     /// Of [`over_copies`](Self::over_copies), those of a texture whose buffer's bytes are in an
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c161b415cf 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -357,6 +357,8 @@ struct Shadowed {
+     /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
+     /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
+     trackable: bool,
++    /// Mipmap level count of the target texture, for single- vs multi-mip copy diagnostics.
++    levels: u32,
+ }
+ 
+ impl Shadowed {
+@@ -4816,6 +4818,7 @@ impl RenderCommandEncoder {
+                         base_extent: target.texture.shadow_base_extent(),
+                         held,
+                         trackable,
++                        levels: target.texture.descriptor().mipmap_level_count,
+                         load_clears: target.clear_color().is_some(),
+                         cleared,
+                         resolved,
+@@ -4832,6 +4835,7 @@ impl RenderCommandEncoder {
+         // together: one copy's regions share no texel. Reuse one scratch buffer across shadows.
+         let mut reading: Vec<(Area, bool)> = Vec::new();
+         let mut planned: Vec<Vec<Planned>> = Vec::with_capacity(self.shadowed.len());
++        let mut clean_skips = 0u64;
+         for (slot, s) in self.shadowed.iter_mut().enumerate() {
+             reading.clear();
+             for (read, &place) in reads.iter().zip(&places) {
+@@ -4841,9 +4845,12 @@ impl RenderCommandEncoder {
+             }
+             planned.push(match reading.is_empty() {
+                 true => Vec::new(),
+-                false => s.held.plan(&reading),
++                false => s.held.plan_counting(&reading, &mut clean_skips),
+             });
+         }
++        if clean_skips > 0 {
++            self.building().count_by(Metric::ShadowCleanSkips, clean_skips);
++        }
+         // The first draw plans one whole area per level of the view. A bit
+         // names the image's level, so two views need not start or end alike.
+         // An image has at most 32 levels (its dimensions are u32, texture::shape).
+@@ -4882,6 +4889,7 @@ impl RenderCommandEncoder {
+         let (mut away, mut back, mut copies) = (Vec::new(), Vec::new(), Vec::new());
+         let mut clears = Vec::new();
+         let (mut count, mut copied_bytes) = (0, Copied::default());
++        let (mut single_mip_copies, mut multi_mip_copies) = (0u64, 0u64);
+         let (untouched, render_area) = (!self.pass_drew, self.pass.area);
+         // A copy of a level and layer the pass's load clears, before the rendering began, takes
+         // the clear: the rendering begins first.
+@@ -4961,6 +4969,7 @@ impl RenderCommandEncoder {
+             if copied.is_empty() {
+                 continue;
+             }
++            if s.levels <= 1 { single_mip_copies += 1; } else { multi_mip_copies += 1; }
+             let regions: Vec<vk::ImageCopy> = (copied.iter())
+                 .map(|area| region(area, s.aspects))
+                 .collect();
+@@ -5025,6 +5034,12 @@ impl RenderCommandEncoder {
+             building.count(Metric::OtherBarriers);
+             building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
+             core.counters.attachment_read_copied(count, &copied_bytes);
++            if single_mip_copies > 0 {
++                building.count_by(Metric::ShadowCopySingleMip, single_mip_copies);
++            }
++            if multi_mip_copies > 0 {
++                building.count_by(Metric::ShadowCopyMultiMip, multi_mip_copies);
++            }
+             // The copies write the shadows alone, each in the barrier that moved it back.
+             building.unordered().clear();
+             Ok(())
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index a411895d8a04f7e6fd297d95341c3952034fc89b..96d21aad8ee31587355ab4bbcf9eb46ff3a0e3f5 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -434,6 +434,13 @@ impl Held {
+     /// fragment's own pixel where both are, after a barrier where either is. The shadow holds
+     /// every read from then, up to date where the copies reach.
+     pub(crate) fn plan(&mut self, reads: &[(Area, bool)]) -> Vec<Planned> {
++        let mut skipped = 0;
++        self.plan_counting(reads, &mut skipped)
++    }
++
++    /// Like [`plan`](Self::plan), adding to `skipped` each non-empty read already covered
++    /// cleanly by `self.areas` without overlapping `self.stale`.
++    pub(crate) fn plan_counting(&mut self, reads: &[(Area, bool)], skipped: &mut u64) -> Vec<Planned> {
+         let new = self.moment();
+         let mut copies = Vec::new();
+         for &(read, own_pixel) in reads.iter().filter(|(read, _)| !read.is_empty()) {
+@@ -441,6 +448,9 @@ impl Held {
+                 .map(|held| read.past(held))
+                 .min_by_key(Area::texels)
+                 .unwrap_or(read);
++            if past.is_empty() && !self.stale.iter().any(|st| !read.meet(st).is_empty()) {
++                *skipped += 1;
++            }
+             if !past.is_empty() {
+                 join(
+                     &mut copies,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index cd7c5e37940c01e9ce45b06070150d9e77791277..673654f4350dd6f607f9c97d4eb2f9ca8b29744c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3375,6 +3375,9 @@ impl Device {
+             if let Unplaced::Refuse = unplaced {
+                 return Err(Error::Refused(Refusal::TextureNotInPlace { cause: *cause }));
+             }
++            if let OverCause::PlaneLayout(pl_cause) = *cause {
++                log_plane_layout_once(&d, named.place.offset, named.place.bytes_per_row, pl_cause);
++            }
+             named.form = Form::Copied(*cause);
+             // A copied colour render target over a buffer on a tile-only device without the
+             // feedback loop or unified layouts keeps a sampleable GENERAL home layout (matching
+@@ -13586,6 +13589,28 @@ mod sampled_view_tests;
+ #[path = "tests/memoryless_transient.rs"]
+ mod memoryless_transient_tests;
+ 
++
++fn log_plane_layout_once(
++    d: &TextureDescriptor,
++    offset: u64,
++    bytes_per_row: u64,
++    cause: PlaneLayoutCause,
++) {
++    type Key = (PixelFormat, u32, u32, u64, u64, PlaneLayoutCause);
++    static SEEN: std::sync::OnceLock<Mutex<Vec<Key>>> = std::sync::OnceLock::new();
++    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
++    let key = (d.pixel_format, d.width, d.height, bytes_per_row, offset % 64, cause);
++    let mut list = lock(seen);
++    if list.len() >= 16 || list.contains(&key) {
++        return;
++    }
++    list.push(key);
++    eprintln!(
++        "metal2vulkan: rt-diag plane-layout: fmt={:?} {}x{} bpr={} off%64={} cause={:?}",
++        d.pixel_format, d.width, d.height, bytes_per_row, offset % 64, cause,
++    );
++}
++
+ #[cfg(test)]
+ mod explicit_in_block_tests {
+     use super::*;
