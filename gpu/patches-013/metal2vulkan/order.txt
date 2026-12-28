@@ -1,0 +1,7 @@
+Runtime-import-Android-dma-heap-for-Shared-pool.patch
+Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
+Runtime-use-paired-release-acquire-for-Shared-DMA-BU.patch
+Runtime-add-coherent-write-combined-blocks-for-non-c.patch
+Runtime-track-heap-placements-in-shadow_clean-with-s.patch
+Runtime-retry-aligned-row_pitch-for-height-1-explici.patch
+Runtime-add-shadow-reuse-and-PlaneLayout-diagnostic-.patch
