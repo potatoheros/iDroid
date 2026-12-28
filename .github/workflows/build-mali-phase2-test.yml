@@ -13,8 +13,12 @@ env:
   P2_M2V: Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
   P3_M2V: Runtime-use-paired-release-acquire-for-Shared-DMA-BUF.patch
   P4_M2V: Runtime-add-coherent-write-combined-blocks-for-non-co.patch
+  P5_M2V: Runtime-track-heap-placements-in-shadow-clean.patch
+  P6_M2V: Runtime-round-row-pitch-for-height-1-explicit-DMA-BUF.patch
+  P7_M2V: Runtime-add-shadow-and-plane-layout-diagnostics.patch
   P1_RVG: Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
   P2_RVG: Use-write-combined-staging-for-surface-fills-and-expo.patch
+  P3_RVG: Export-shadow-clean-and-mip-copy-metrics.patch
 
 jobs:
   build-gpu-lib:
@@ -42,11 +46,11 @@ jobs:
           rm -rf "$PR_TREE"
           git worktree add --detach "$PR_TREE" "$BASE_SHA"
           echo "PR_TREE=$PR_TREE" >> "$GITHUB_ENV"
-          python3 - "$PR_TREE" "$P1_M2V" "$P2_M2V" "$P3_M2V" "$P4_M2V" "$P1_RVG" "$P2_RVG" <<'PY'
+          python3 - "$PR_TREE" "$P1_M2V" "$P2_M2V" "$P3_M2V" "$P4_M2V" "$P5_M2V" "$P6_M2V" "$P7_M2V" "$P1_RVG" "$P2_RVG" "$P3_RVG" <<'PY'
           import pathlib, sys
           root = pathlib.Path(sys.argv[1])
-          m2v = sys.argv[2:6]
-          rvg = sys.argv[6:8]
+          m2v = sys.argv[2:9]
+          rvg = sys.argv[9:12]
           for sub, add in [("metal2vulkan", m2v), ("reims-vgpu", rvg)]:
               sp = root / "gpu/patches" / sub / "series"
               lines = [l.rstrip("\r\n") for l in sp.read_text().splitlines() if l.strip()]
@@ -66,6 +70,8 @@ jobs:
           cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
           cargo test -p metal2vulkan-runtime --lib explicit_in_block_tests
           cargo test -p metal2vulkan-runtime --lib merge_buffer_barriers_tests
+          cargo test -p metal2vulkan-runtime --lib shadow
+          cargo test -p metal2vulkan-runtime --lib alias
           cargo check -p metal2vulkan-runtime --tests
           cd "$PR_TREE/work/src/reims-vgpu"
           rustup toolchain install
@@ -75,6 +81,7 @@ jobs:
             libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev \
             libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev >/dev/null
           cargo test -p reims-vgpu-vulkan --lib coherence_flush_breakdown_bytes_fold_by_their_rise
+          cargo test -p reims-vgpu-vulkan --lib shadow_diag_metrics_fold_by_their_rise
           cargo check -p reims-vgpu-vulkan --tests
           cargo check -p reims-vgpu --tests --features testkit
           cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests:: -- --skip on_vulkan_a_fresh_cache_reads_zero_before_its_first_write --skip a_shape_not_made_in_place_logs_each_kind_of_its_why_once
@@ -97,11 +104,11 @@ jobs:
           OUT="$GITHUB_WORKSPACE/out_p2_artifacts"
           rm -rf "$OUT" && mkdir -p "$OUT"
           cp "$PR_TREE/build/gpu/dist/lib/libreims_vgpu.so" "$OUT/"
-          for p in $(tail -n 2 "$PR_TREE/gpu/patches/metal2vulkan/series"); do
+          for p in $(tail -n 5 "$PR_TREE/gpu/patches/metal2vulkan/series"); do
             cp "$PR_TREE/gpu/patches/metal2vulkan/$p" "$OUT/"
           done
           cp "$PR_TREE/gpu/patches/metal2vulkan/series" "$OUT/metal2vulkan.series"
-          for p in $(tail -n 1 "$PR_TREE/gpu/patches/reims-vgpu/series"); do
+          for p in $(tail -n 2 "$PR_TREE/gpu/patches/reims-vgpu/series"); do
             cp "$PR_TREE/gpu/patches/reims-vgpu/$p" "$OUT/"
           done
           cp "$PR_TREE/gpu/patches/reims-vgpu/series" "$OUT/reims-vgpu.series"
