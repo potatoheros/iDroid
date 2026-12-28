@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:45:00 +0800
+Subject: [PATCH] Runtime: retry aligned row_pitch for height-1 explicit DMA-BUF images
+
+When creating a height-1 non-attachment Explicit::InBlock
+DRM_FORMAT_MOD_LINEAR image fails with INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+retry power-of-two aligned row pitches (64/128/256/512) while keeping
+strict offset, row_pitch, and memory requirement checks.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6729,20 +6729,10 @@
+         Explicit::InBlock => {
+             let device = &core.device;
+             let mut list = plan.format_list();
+-            let mut external = vk::ExternalMemoryImageCreateInfo::default();
+-            let planes = explicit_planes(bind);
+-            let mut explicit_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
+             let handle = handle.expect("an explicit image in a block shares the import's handle");
+-            let info = explicit_info(
+-                image_info(d, shape, plan, &mut list),
+-                plan,
+-                handle,
+-                &planes,
+-                &mut external,
+-                &mut explicit_ci,
+-            );
++            let base_info = image_info(d, shape, plan, &mut list);
+             // SAFETY: the caller's contract: the device's queries offer the modifier's image.
+-            let (image, laid) = unsafe { explicit_image(core, &info, bind, plan.unit) }?;
++            let (image, laid) = unsafe { create_explicit_image(core, base_info, plan, handle, bind) }?;
+             let mut dedicated = vk::MemoryDedicatedRequirements::default();
+             let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+             let of = vk::ImageMemoryRequirementsInfo2::default().image(image);
+@@ -6951,7 +6941,76 @@
+     bind: Bind,
+     unit: Option<CopyUnit>,
+ ) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
+-    let unfit = |cause| Err(Unmade::Unfit(OverCause::PlaneLayout(cause)));
++    unsafe { explicit_image_attempt(core, info, bind, unit) }.map_err(|(e, _)| e)
++}
++
++/// Candidate `row_pitch` values for a 1-row (`height == 1`) explicit `DRM_FORMAT_MOD_LINEAR`
++/// image when the driver refuses the caller's unaligned `bytes_per_row`. With only row 0,
++/// `row_pitch` never offsets any texel address, and `unfit_explicit_in_block` still checks
++/// `requirements.size` against the block and buffer bounds.
++fn height_one_explicit_pitches(bytes_per_row: u64) -> impl Iterator<Item = u64> {
++    const ALIGNS: [u64; 4] = [64, 128, 256, 512];
++    let mut last = bytes_per_row;
++    ALIGNS.into_iter().filter_map(move |align| {
++        let next = bytes_per_row.checked_next_multiple_of(align)?;
++        if next > last { last = next; Some(next) } else { None }
++    })
++}
++
++/// Calls [`explicit_image_attempt`], retrying `height == 1` non-attachment `Explicit::InBlock`
++/// planes with power-of-two aligned `row_pitch` values on a real driver `PLANE_LAYOUT` refusal.
++///
++/// # Safety
++/// As [`explicit_image`].
++unsafe fn create_explicit_image(
++    core: &Core,
++    base_info: vk::ImageCreateInfo<'_>,
++    plan: &Plan,
++    handle: vk::ExternalMemoryHandleTypeFlags,
++    bind: Bind,
++) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
++    let mut try_once = |b: Bind| -> Result<(vk::Image, vk::SubresourceLayout), (Unmade, bool)> {
++        let mut ext = vk::ExternalMemoryImageCreateInfo::default();
++        let planes = explicit_planes(b);
++        let mut exp = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
++        let info = explicit_info(base_info, plan, handle, &planes, &mut ext, &mut exp);
++        unsafe { explicit_image_attempt(core, &info, b, plan.unit) }
++    };
++    let (err, real_refusal) = match try_once(bind) {
++        Ok(ok) => return Ok(ok),
++        Err(pair) => pair,
++    };
++    let Bind::InPlace { explicit: Explicit::InBlock, bytes_per_row, .. } = bind else {
++        return Err(err);
++    };
++    let retryable = real_refusal
++        && base_info.extent.height == 1
++        && !plan.linear_usage().contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
++    if !retryable {
++        return Err(err);
++    }
++    for candidate in height_one_explicit_pitches(bytes_per_row) {
++        let retry_bind = match bind {
++            Bind::InPlace { memory, base, memory_types, handle, block_len, at, reach, restore_limit, explicit, .. } =>
++                Bind::InPlace { memory, base, memory_types, handle, block_len, at, bytes_per_row: candidate, reach, restore_limit, explicit },
++            other => other,
++        };
++        match try_once(retry_bind) {
++            Ok(ok) => return Ok(ok),
++            Err((e, true)) => { let _ = e; continue; }
++            Err((e, false)) => return Err(e),
++        }
++    }
++    Err(err)
++}
++
++unsafe fn explicit_image_attempt(
++    core: &Core,
++    info: &vk::ImageCreateInfo,
++    bind: Bind,
++    unit: Option<CopyUnit>,
++) -> Result<(vk::Image, vk::SubresourceLayout), (Unmade, bool)> {
++    let unfit = |cause| Err((Unmade::Unfit(OverCause::PlaneLayout(cause)), false));
+     let asked = explicit_planes(bind);
+     if let Bind::InPlace {
+         explicit: Explicit::DmaBuf(_),
+@@ -6972,10 +7031,12 @@
+     // SAFETY: the caller's contract.
+     let made = unsafe { core.device.create_image(info, None) };
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    let mut simulated_refusal = false;
+     let made = match made {
+         Ok(image) if (core.plane_layout_refused).load(std::sync::atomic::Ordering::Relaxed) => {
+             // SAFETY: nothing else holds the image, which is bound to nothing.
+             unsafe { core.device.destroy_image(image, None) };
++            simulated_refusal = true;
+             Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
+         }
+         made => made,
+@@ -6983,9 +7044,9 @@
+     let image = match made {
+         Ok(image) => image,
+         Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) => {
+-            return unfit(PlaneLayoutCause::Refused);
+-        }
+-        Err(result) => return Err(Error::vulkan("vkCreateImage")(result).into()),
++            return Err((Unmade::Unfit(OverCause::PlaneLayout(PlaneLayoutCause::Refused)), !simulated_refusal));
++        }
++        Err(result) => return Err((Error::vulkan("vkCreateImage")(result).into(), false)),
+     };
+     let plane = vk::ImageSubresource {
+         aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+@@ -7626,27 +7687,25 @@
+             }
+         }
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+-        let planes = explicit_planes(bind);
+-        let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
+-        let info = match bind {
++        let started = crate::host_time();
++        let (image, laid) = match bind {
+             Bind::InPlace {
+                 explicit: Explicit::DmaBuf(_) | Explicit::InBlock,
+                 handle: Some(handle),
+                 ..
+-            } => explicit_info(info, plan, handle, &planes, &mut external, &mut explicit),
+-            Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
+-            Bind::Pooled | Bind::Transient | Bind::Heap { .. } => info,
+-        };
+-        let started = crate::host_time();
+-        let (image, laid) = match planes {
+-            // SAFETY: the caller's contract: the device's queries offer the modifier's image; its
+-            // plane is checked against the dma-buf, and the driver judges and lays it.
+-            Some(_) => unsafe { explicit_image(core, &info, bind, plan.unit) }
++            } => unsafe { create_explicit_image(core, info, plan, handle, bind) }
+                 .map(|(image, laid)| (image, Some(laid)))?,
+-            // SAFETY: the caller's contract: the device makes such an image.
+-            None => unsafe { device.create_image(&info, None) }
+-                .map(|image| (image, None))
+-                .map_err(Error::vulkan("vkCreateImage"))?,
++            Bind::InPlace { handle, .. } => {
++                let info = linear_info(info, plan, handle, &mut external);
++                unsafe { device.create_image(&info, None) }
++                    .map(|image| (image, None))
++                    .map_err(Error::vulkan("vkCreateImage"))?
++            }
++            Bind::Pooled | Bind::Transient | Bind::Heap { .. } => {
++                unsafe { device.create_image(&info, None) }
++                    .map(|image| (image, None))
++                    .map_err(Error::vulkan("vkCreateImage"))?
++            }
+         };
+         let created = crate::host_time() - started;
+         self.image = Some(image);
+@@ -13679,4 +13738,18 @@
+         assert!(shared_dmabuf_feature(true) == vk::ExternalMemoryFeatureFlags::IMPORTABLE);
+         assert!(shared_dmabuf_feature(false) == vk::ExternalMemoryFeatureFlags::EXPORTABLE);
+     }
+-}
++
++    #[test]
++    fn height_one_explicit_pitches_rounds_up_without_duplicates_or_overflow() {
++        let p = |b| height_one_explicit_pitches(b).collect::<Vec<_>>();
++        assert_eq!(p(1), vec![64, 128, 256, 512]);
++        assert_eq!(p(4), vec![64, 128, 256, 512]);
++        assert_eq!(p(16), vec![64, 128, 256, 512]);
++        assert_eq!(p(64), vec![128, 256, 512]);
++        assert_eq!(p(68), vec![128, 256, 512]);
++        assert_eq!(p(128), vec![256, 512]);
++        assert_eq!(p(300), vec![512]);
++        assert_eq!(p(512), Vec::<u64>::new());
++        assert_eq!(p(u64::MAX), Vec::<u64>::new());
++    }
++}
+-- 
+2.45.0
