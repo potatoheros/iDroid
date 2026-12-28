@@ -59,6 +59,7 @@ jobs:
         run: |
           set -eu
           cd "$PR_TREE"
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan || scripts/gpu-sources.sh save metal2vulkan reims-vgpu
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
           cd "$PR_TREE/work/src/metal2vulkan"
           rustup toolchain install
