@@ -1,0 +1,108 @@
+name: Build Mali Phase 2 Test GPU Lib
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  P1_M2V: Runtime-import-Android-dma-heap-for-Shared-pool.patch
+  P2_M2V: Runtime-lay-Shared-DMA-BUF-pool-textures-in-place.patch
+  P3_M2V: Runtime-use-paired-release-acquire-for-Shared-DMA-BUF.patch
+  P4_M2V: Runtime-add-coherent-write-combined-blocks-for-non-co.patch
+  P1_RVG: Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
+  P2_RVG: Use-write-combined-staging-for-surface-fills-and-expo.patch
+
+jobs:
+  build-gpu-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: mali-phase2-test
+          fetch-depth: 0
+      - name: Setup Android NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Prepare overlay on current branch HEAD
+        run: |
+          set -eu
+          BASE_SHA=$(git rev-parse HEAD)
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          echo "Building from branch HEAD: $BASE_SHA"
+          PR_TREE="$RUNNER_TEMP/idroid-p2"
+          rm -rf "$PR_TREE"
+          git worktree add --detach "$PR_TREE" "$BASE_SHA"
+          echo "PR_TREE=$PR_TREE" >> "$GITHUB_ENV"
+          python3 - "$PR_TREE" "$P1_M2V" "$P2_M2V" "$P3_M2V" "$P4_M2V" "$P1_RVG" "$P2_RVG" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          m2v = sys.argv[2:6]
+          rvg = sys.argv[6:8]
+          for sub, add in [("metal2vulkan", m2v), ("reims-vgpu", rvg)]:
+              sp = root / "gpu/patches" / sub / "series"
+              lines = [l.rstrip("\r\n") for l in sp.read_text().splitlines() if l.strip()]
+              for p in add:
+                  if p not in lines:
+                      lines.append(p)
+              sp.write_text("\n".join(lines) + "\n")
+          PY
+      - name: Apply GPU patches and check tests
+        run: |
+          set -eu
+          cd "$PR_TREE"
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          cd "$PR_TREE/work/src/metal2vulkan"
+          rustup toolchain install
+          cargo test -p metal2vulkan-runtime --lib shared_dmabuf_tests
+          cargo test -p metal2vulkan-runtime --lib explicit_in_block_tests
+          cargo test -p metal2vulkan-runtime --lib merge_buffer_barriers_tests
+          cargo check -p metal2vulkan-runtime --tests
+          cd "$PR_TREE/work/src/reims-vgpu"
+          rustup toolchain install
+          sudo apt-get update -qq && sudo apt-get install -y -qq \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev \
+            libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev >/dev/null
+          cargo test -p reims-vgpu-vulkan --lib coherence_flush_breakdown_bytes_fold_by_their_rise
+          cargo check -p reims-vgpu-vulkan --tests
+          cargo check -p reims-vgpu --tests --features testkit
+          cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests::
+      - name: Build Android arm64 libreims_vgpu.so
+        run: |
+          set -eu
+          cd "$PR_TREE/work/src/reims-vgpu"
+          rustup target add aarch64-linux-android
+          cd "$PR_TREE"
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so
+          scripts/gpu-sources.sh save metal2vulkan reims-vgpu
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          ls -lh build/gpu/dist/lib/libreims_vgpu.so
+      - name: Collect verified artifacts
+        run: |
+          set -eu
+          OUT="$GITHUB_WORKSPACE/out_p2_artifacts"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          cp "$PR_TREE/build/gpu/dist/lib/libreims_vgpu.so" "$OUT/"
+          for p in "$P3_M2V" "$P4_M2V"; do
+            cp "$PR_TREE/gpu/patches/metal2vulkan/$p" "$OUT/"
+          done
+          cp "$PR_TREE/gpu/patches/metal2vulkan/series" "$OUT/metal2vulkan.series"
+          cp "$PR_TREE/gpu/patches/reims-vgpu/$P2_RVG" "$OUT/"
+          cp "$PR_TREE/gpu/patches/reims-vgpu/series" "$OUT/reims-vgpu.series"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mali-phase2-gpu-lib
+          path: out_p2_artifacts/*
+          retention-days: 7
