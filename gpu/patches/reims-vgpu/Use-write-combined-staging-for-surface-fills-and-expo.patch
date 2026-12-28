@@ -1,0 +1,725 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:30:00 +0800
+Subject: [PATCH] Use write-combined staging for surface fills and export flush breakdown
+
+Route MTLResourceCPUCacheModeWriteCombined scratch buffers through
+rt::Device::take_write_combined_block. Split IOSurface staged copy
+spares and reservations into isolated Way::In (write-combined fills)
+and Way::Out (cached downloads) pools so Way::In fills skip
+vkFlushMappedMemoryRanges without hurting Way::Out CPU read bandwidth.
+Also export rt-shared-{reach,retire,event,staging}-flushed-bytes in
+folded_counts for coherence attribution.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1190,7 +1190,18 @@
+     let clock = crate::os::OsClock::new();
+     let allocated = pool_allocations_here();
+     let began = clock.now_mono();
+-    let block = take(device, sel, rt::MemoryClass::Shared, length).ok()?;
++    let write_combined = (raw & 0xf) == 1;
++    let block = if write_combined {
++        match device.rt().take_write_combined_block(length) {
++            Ok(block) => block,
++            Err(error) => {
++                rt_refused_create(sel, &error);
++                return None;
++            }
++        }
++    } else {
++        take(device, sel, rt::MemoryClass::Shared, length).ok()?
++    };
+     let taken = clock.now_mono();
+     let allocations = pool_allocations_here().wrapping_sub(allocated);
+     let made = device.rt().new_buffer(block.id, 0, length, None);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1096,6 +1096,14 @@
+ /// The code of the bytes those calls named, each range widened to whole multiples of the device's
+ /// `nonCoherentAtomSize` (`Metrics::shared_flushed_bytes`).
+ pub const SHARED_FLUSHED_BYTES_CODE: &str = "rt-shared-flushed-bytes";
++/// Bytes of `shared_flushed_bytes` flushed before submission (`Point::Reach`).
++pub const SHARED_REACH_FLUSHED_BYTES_CODE: &str = "rt-shared-reach-flushed-bytes";
++/// Bytes of `shared_flushed_bytes` flushed on command-buffer retirement (`Point::Retirement`).
++pub const SHARED_RETIRE_FLUSHED_BYTES_CODE: &str = "rt-shared-retire-flushed-bytes";
++/// Bytes of `shared_flushed_bytes` flushed before host sees a GPU event signal (`Point::EventSeen`).
++pub const SHARED_EVENT_FLUSHED_BYTES_CODE: &str = "rt-shared-event-flushed-bytes";
++/// Bytes of `shared_flushed_bytes` flushed for runtime host staging accesses (`Point::Staging`).
++pub const SHARED_STAGING_FLUSHED_BYTES_CODE: &str = "rt-shared-staging-flushed-bytes";
+ 
+ /// The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory
+ /// (`Metrics::shared_invalidates`), an amount on the counts line ([`fold_metrics`]).
+@@ -1610,7 +1618,7 @@
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+ /// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 146;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 150;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2298,6 +2306,10 @@
+         (OVER_COPIES_UNKEPT_KIND_CODE, m.over_copies_unkept_kind),
+         (SHARED_FLUSHES_CODE, m.shared_flushes),
+         (SHARED_FLUSHED_BYTES_CODE, m.shared_flushed_bytes),
++        (SHARED_REACH_FLUSHED_BYTES_CODE, m.shared_reach_flushed_bytes),
++        (SHARED_RETIRE_FLUSHED_BYTES_CODE, m.shared_retire_flushed_bytes),
++        (SHARED_EVENT_FLUSHED_BYTES_CODE, m.shared_event_flushed_bytes),
++        (SHARED_STAGING_FLUSHED_BYTES_CODE, m.shared_staging_flushed_bytes),
+         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
+@@ -5511,6 +5523,36 @@
+         assert_eq!(count() - before, 6_800_000);
+     }
+ 
++    /// Coherence flush-point byte breakdowns are cumulative and folded once per rise.
++    #[test]
++    fn coherence_flush_breakdown_bytes_fold_by_their_rise() {
++        let codes = [
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
++        ];
++        let counts = || {
++            let all = crate::answer::degradation_counts();
++            codes.map(|code| all.iter().find(|(c, _)| c == code).map_or(0, |&(_, n)| n))
++        };
++        let before = counts();
++        let mut m = rt::Metrics::default();
++        let mut folded = [0; FOLDED_METRICS];
++        m.shared_reach_flushed_bytes = 100;
++        m.shared_retire_flushed_bytes = 200;
++        m.shared_event_flushed_bytes = 300;
++        m.shared_staging_flushed_bytes = 400;
++        fold(&mut folded, folded_counts(&m));
++        fold(&mut folded, folded_counts(&m));
++        m.shared_staging_flushed_bytes += 50;
++        fold(&mut folded, folded_counts(&m));
++        assert_eq!(
++            std::array::from_fn::<_, 4, _>(|i| counts()[i] - before[i]),
++            [100, 200, 300, 450]
++        );
++    }
++
+     /// Coherence call durations are cumulative wall time, folded once per rise.
+     #[test]
+     fn coherence_call_nanos_fold_by_their_rise() {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -729,6 +729,9 @@
+ pub(crate) const STORAGE_PRIVATE: u64 = 2 << 4;
+ /// `MTLResourceStorageModeShared`, in `MTLResourceOptions`.
+ const STORAGE_SHARED: u64 = 0;
++/// `MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined` for CPU-write-only
++/// staging buffers (`Way::In` fills and `encode_pages`).
++const STORAGE_SHARED_WRITE_COMBINED: u64 = STORAGE_SHARED | 1;
+ /// `MTLResourceStorageModeMask`.
+ pub(crate) const STORAGE_MASK: u64 = 0xf << 4;
+ 
+@@ -2349,7 +2352,7 @@
+             .pieces(device, &self.lens, self.first, self.timed.as_ref());
+         if let Ok(Some(pieces)) = made {
+             let mut state = caches.lock();
+-            state.reserved.entry(block).or_default().extend(pieces);
++            state.reserved.entry((block, Way::Out)).or_default().extend(pieces);
+         }
+     }
+ }
+@@ -4072,7 +4075,10 @@
+     /// [`Caches::set_staged`]), the platform's clock, which times the host's CPU's part of each.
+     staged: Option<Now>,
+     /// The staged copies' kept pieces (the module doc, "Staged copies").
++    /// Kept pieces for `Way::Out` downloads (cached Shared, fast CPU reads).
+     spares: Arc<Spares<P>>,
++    /// Kept pieces for `Way::In` fills (write-combined/coherent where available, no flush).
++    fill_spares: Arc<Spares<P>>,
+     /// Whether a download or a release may go straight from a cache's dirty shapes into its
+     /// pages (the module doc, "Straight downloads"): always, but in a test of the copy through
+     /// the buffer, which the caches make wherever a straight one does not go (a test's
+@@ -4081,12 +4087,12 @@
+     /// Pieces taken or made for a block's next staged copy with the caches' lock let go of, by
+     /// block (the module doc, "Staged copies"): the copy takes them before an idle kept piece,
+     /// and gives back what it leaves ([`Spares::pieces_from`]).
+-    reserved: HashMap<u64, Vec<Piece<P>>>,
++    reserved: HashMap<(u64, Way), Vec<Piece<P>>>,
+     /// The pieces a staged copy took from those reserved for its block and left
+     /// ([`Spares::pieces_from`]), by block: the next copy of the block under the same hold of the
+     /// lock takes them first, as named again its copy out and its fill; the rest are given back
+     /// as the lock is let go of ([`Locked`]).
+-    left_over: HashMap<u64, Vec<Piece<P>>>,
++    left_over: HashMap<(u64, Way), Vec<Piece<P>>>,
+     /// The scratch pieces given back under the lock ([`Self::give_back`]), and the imports of
+     /// pages no shape lies in place over any more ([`Self::let_go_of_imports`]), let go of once it
+     /// is let go of ([`Locked`]).
+@@ -4541,7 +4547,8 @@
+             aged_at: 0,
+             aged: Vec::new(),
+             staged: None,
+-            spares: Arc::new(Spares::new(SPARE_BYTES, PIECE)),
++            spares: Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED)),
++            fill_spares: Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED_WRITE_COMBINED)),
+             straight: true,
+             reserved: HashMap::default(),
+             left_over: HashMap::default(),
+@@ -8319,7 +8326,7 @@
+             // leaves it lacking them still.
+             let (lacks, changed) = (cache.lacks, cache.changed.clone());
+             // A view or runs: the host's CPU reads none of the pages.
+-            let staging = (None, &self.spares, &mut Vec::new(), None);
++            let staging = (None, &self.fill_spares, &mut Vec::new(), None);
+             let mut whole = refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &[])?;
+             let view = match &cache.pages {
+                 Some(CachePages::View(pages)) => Some(pages),
+@@ -8483,8 +8490,7 @@
+         wait_for_users::<P>(&cb, &self.ends, cache)?;
+         note_fill_waits(cache, asker, &self.held, &mut self.counts);
+         let timed = self.staged.as_ref();
+-        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
+-        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
++        let mut reserve = self.take_reserve(block, Way::In);
+         // An image in place over the pages holds them already (the module doc of [`shapes`], "In
+         // place").
+         let every: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.in_place.is_none();
+@@ -8497,12 +8503,10 @@
+             cache,
+             (Way::In, block, straight.then_some(every)),
+             &mut self.counts,
+-            (timed, &self.spares, &mut reserve),
++            (timed, &self.fill_spares, &mut reserve),
+             (None, Some(&mut read)),
+         );
+-        if !reserve.is_empty() {
+-            self.left_over.insert(block, reserve);
+-        }
++        self.put_left_over(block, Way::In, reserve);
+         let (staged, copied) = staged?;
+         if let Some(staged) = staged {
+             cb.add_completed_handler(ON, Box::new(move |_: CompletedInfo| staged.done()))?;
+@@ -8665,8 +8669,7 @@
+         #[cfg(windows)]
+         let planes = cache.shapes.iter().any(|s| s.plane && s.owed);
+         let timed = self.staged.as_ref();
+-        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
+-        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
++        let mut reserve = self.take_reserve(block, Way::In);
+         let owed: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.owed;
+         // Its staged read of the pages is made once the lock is let go of, before its command
+         // buffer's commit ([`OwedRead`]).
+@@ -8679,7 +8682,7 @@
+                     shapes::fill_clears::<P>(pass_of, &cb, &mut cache.shapes, owed, counts)?;
+                 return Ok((Vec::new(), cleared));
+             }
+-            let staging = (timed, &self.spares, &mut reserve);
++            let staging = (timed, &self.fill_spares, &mut reserve);
+             if straight {
+                 // An image in place over the pages holds them already (the module doc of
+                 // [`shapes`], "In place").
+@@ -8712,9 +8715,7 @@
+             Ok((back, whole))
+         };
+         let filled = filled();
+-        if !reserve.is_empty() {
+-            self.left_over.insert(block, reserve);
+-        }
++        self.put_left_over(block, Way::In, reserve);
+         let (back, whole) = filled?;
+         #[cfg(windows)]
+         if planes {
+@@ -9040,8 +9041,10 @@
+             }
+         }
+         self.watched.0.lock().remove(&block);
+-        if let Some(reserve) = self.reserved.remove(&block) {
+-            self.give_back(reserve);
++        for way in [Way::In, Way::Out] {
++            if let Some(reserve) = self.reserved.remove(&(block, way)) {
++                self.give_back(reserve);
++            }
+         }
+         Ok(gone)
+     }
+@@ -9060,7 +9063,7 @@
+     /// staged, or it would make none. A copy out that moves fewer bytes (the record narrows it)
+     /// lays them in no more pieces, none longer.
+     fn lacking(&mut self, block: u64, way: Way) -> Option<(Vec<u64>, bool)> {
+-        let (_, lacking, first) = self.reserve_spares(&[(block, way)]).pop()?;
++        let (_, _, lacking, first) = self.reserve_spares(&[(block, way)]).pop()?;
+         Some((lacking, first))
+     }
+ 
+@@ -9069,6 +9072,25 @@
+     /// ([`refill`], none where the copy moves none, [`SurfaceCache::moves_none_out`]), and
+     /// whether it is the cache's first staged copy; `None` where its copies that way are not
+     /// staged.
++    fn spares_for(&self, way: Way) -> &Arc<Spares<P>> {
++        match way {
++            Way::In => &self.fill_spares,
++            Way::Out => &self.spares,
++        }
++    }
++
++    fn take_reserve(&mut self, block: u64, way: Way) -> Vec<Piece<P>> {
++        let mut r = self.reserved.remove(&(block, way)).unwrap_or_default();
++        r.extend(self.left_over.remove(&(block, way)).unwrap_or_default());
++        r
++    }
++
++    fn put_left_over(&mut self, block: u64, way: Way, reserve: Vec<Piece<P>>) {
++        if !reserve.is_empty() {
++            self.left_over.entry((block, way)).or_default().extend(reserve);
++        }
++    }
++
+     fn staged_lens(&self, block: u64, way: Way) -> Option<(Vec<u64>, bool)> {
+         let cache = self.by_block.get(&block)?;
+         self.staged.as_ref()?;
+@@ -9122,18 +9144,30 @@
+     /// So the kept pieces counted for a copy are its own while the lock is let go of to make what
+     /// they lack: no other copy takes them meanwhile, and no other block's reservation counts
+     /// them.
+-    fn reserve_spares(&mut self, wants: &[(u64, Way)]) -> Vec<(u64, Vec<u64>, bool)> {
+-        let mut by_block: Vec<(u64, Vec<u64>, bool)> = Vec::new();
++    fn reserve_spares(&mut self, wants: &[(u64, Way)]) -> Vec<(u64, Way, Vec<u64>, bool)> {
++        let mut by_in: Vec<(u64, Vec<u64>, bool)> = Vec::new();
++        let mut by_out: Vec<(u64, Vec<u64>, bool)> = Vec::new();
+         for &(block, way) in wants {
+             let Some((lens, first)) = self.staged_lens(block, way) else {
+                 continue;
+             };
+-            match by_block.iter_mut().find(|(b, _, _)| *b == block) {
++            let target = match way {
++                Way::In => &mut by_in,
++                Way::Out => &mut by_out,
++            };
++            match target.iter_mut().find(|(b, _, _)| *b == block) {
+                 Some((_, all, _)) => all.extend(lens),
+-                None => by_block.push((block, lens, first)),
+-            }
+-        }
+-        self.reserve_pieces(by_block)
++                None => target.push((block, lens, first)),
++            }
++        }
++        let mut out = Vec::new();
++        for (b, l, f) in self.reserve_pieces(by_in, Way::In) {
++            out.push((b, Way::In, l, f));
++        }
++        for (b, l, f) in self.reserve_pieces(by_out, Way::Out) {
++            out.push((b, Way::Out, l, f));
++        }
++        out
+     }
+ 
+     /// The lengths of `by_block` left to make, by block, in their copies' order: those neither
+@@ -9147,10 +9181,11 @@
+     fn reserve_pieces(
+         &mut self,
+         mut by_block: Vec<(u64, Vec<u64>, bool)>,
++        way: Way,
+     ) -> Vec<(u64, Vec<u64>, bool)> {
+         let mut fits = 0;
+         for (block, lens, _) in &mut by_block {
+-            let mut reserved: Vec<u64> = (self.reserved.get(block).into_iter().flatten())
++            let mut reserved: Vec<u64> = (self.reserved.get(&(*block, way)).into_iter().flatten())
+                 .map(|b| b.length())
+                 .collect();
+             lens.retain(|&length| {
+@@ -9171,7 +9206,8 @@
+         let mut taken = 0;
+         for slot in idle.iter_mut().take(fits) {
+             let at = self.staged.as_ref().map(|now| now());
+-            let Some(piece) = self.spares.take(self.spares.piece) else {
++            let spares = self.spares_for(way);
++            let Some(piece) = spares.take(spares.piece) else {
+                 break;
+             };
+             if let (Some(now), Some(at)) = (&self.staged, at) {
+@@ -9196,7 +9232,7 @@
+             if let Some((i, j, _)) = picked {
+                 let (block, lens, _) = &mut by_block[i];
+                 lens.remove(j);
+-                self.reserved.entry(*block).or_default().push(piece);
++                self.reserved.entry((*block, way)).or_default().push(piece);
+             }
+         }
+         by_block.retain(|(_, lens, _)| !lens.is_empty());
+@@ -9390,26 +9426,25 @@
+         wait_before::<P>(&cb, signal.as_ref())?;
+         let users = wait_for_users::<P>(&cb, &self.ends, cache)?;
+         let timed = self.staged.as_ref();
+-        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
+-        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
++        let mut reserve_in = self.take_reserve(block, Way::In);
++        let mut reserve = self.take_reserve(block, Way::Out);
+         // A buffer that lacks the pages takes them first ("Straight fills"), so the copy moves
+         // the pages' own bytes beside the shapes' writes; not for a copy that moves none or goes
+         // straight, which reads nothing of the buffer. Its staged read of the pages is made once
+         // the lock is let go of, before the commit ([`OwedRead`]).
+         let mut read = None;
+-        let staging = (timed, &self.spares, &mut reserve, Some(&mut read));
+         let refilled = if moves_none || straight {
+             Ok(Encoded::RECORDED)
+         } else {
+             let ahead = cache.shapes_ahead(&self.ends);
++            let staging = (timed, &self.fill_spares, &mut reserve_in, Some(&mut read));
+             refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &ahead)
+         };
++        self.put_left_over(block, Way::In, reserve_in);
+         let refilled = match refilled {
+             Ok(refilled) => refilled,
+             Err(raise) => {
+-                if !reserve.is_empty() {
+-                    self.left_over.insert(block, reserve);
+-                }
++                self.put_left_over(block, Way::Out, reserve);
+                 return Err(raise);
+             }
+         };
+@@ -9435,9 +9470,7 @@
+         let (back, mut whole) = match back {
+             Ok(back) => back,
+             Err(raise) => {
+-                if !reserve.is_empty() {
+-                    self.left_over.insert(block, reserve);
+-                }
++                self.put_left_over(block, Way::Out, reserve);
+                 return Err(raise);
+             }
+         };
+@@ -9457,9 +9490,7 @@
+             ),
+             false => Ok((None, Encoded::REFUSED)),
+         };
+-        if !reserve.is_empty() {
+-            self.left_over.insert(block, reserve);
+-        }
++        self.put_left_over(block, Way::Out, reserve);
+         let (mut staged, copied) = staged?;
+         fold(&mut whole, copied);
+         let whole = whole.recorded();
+@@ -9682,8 +9713,8 @@
+             return Ok((Failure::OutOfMemory, Vec::new()));
+         }
+         let timed = self.staged.as_ref();
+-        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
+-        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
++        let mut reserve_in = self.take_reserve(block, Way::In);
++        let mut reserve = self.take_reserve(block, Way::Out);
+         let mut stagings = Vec::new();
+         let mut whole = Encoded::RECORDED;
+         // The buffer takes the pages first where it lacks them, so the copy moves the pages' own
+@@ -9697,7 +9728,7 @@
+             // A fill leaves the record whole where it copies nothing, as [`copy`]'s does.
+             cache.changed = Changed::All;
+             let ways = (Way::In, block, None);
+-            let staging = (timed, &self.spares, &mut reserve);
++            let staging = (timed, &self.fill_spares, &mut reserve_in);
+             match copy_on::<P>(
+                 device,
+                 blit,
+@@ -9757,9 +9788,8 @@
+             }
+             cache.changed = changed;
+         }
+-        if !reserve.is_empty() {
+-            self.left_over.insert(block, reserve);
+-        }
++        self.put_left_over(block, Way::In, reserve_in);
++        self.put_left_over(block, Way::Out, reserve);
+         self.owed_reads.owe(block, None, read);
+         copied?;
+         self.counts.synchronized += 1;
+@@ -11463,12 +11493,14 @@
+     /// Stages every cache's copies from now on (the module doc, "Staged copies"), the host's
+     /// CPU's part of each timed by `now`: set once, at the device's make, before any cache.
+     pub(crate) fn set_staged(&self, now: Now) {
+-        let spares = Arc::new(Spares::new(SPARE_BYTES, PIECE));
++        let spares = Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED));
++        let fill_spares = Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED_WRITE_COMBINED));
+         let mut state = self.lock();
+         state.staged = Some(now);
+         let was = std::mem::replace(&mut state.spares, spares);
++        let was_fill = std::mem::replace(&mut state.fill_spares, fill_spares);
+         drop(state);
+-        drop(was);
++        drop((was, was_fill));
+         self.staged.store(true, Ordering::Release);
+     }
+ 
+@@ -11478,10 +11510,12 @@
+     #[cfg(test)]
+     pub(crate) fn set_staging_piece(&self, piece: u64) {
+         let mut state = self.lock();
+-        let spares = Spares::new(TEST_SPARE_PIECES * piece, piece);
++        let spares = Spares::new(TEST_SPARE_PIECES * piece, piece, STORAGE_SHARED);
++        let fill_spares = Spares::new(TEST_SPARE_PIECES * piece, piece, STORAGE_SHARED_WRITE_COMBINED);
+         let was = std::mem::replace(&mut state.spares, Arc::new(spares));
++        let was_fill = std::mem::replace(&mut state.fill_spares, Arc::new(fill_spares));
+         drop(state);
+-        drop(was);
++        drop((was, was_fill));
+     }
+ 
+     /// Has every download and release copy through its cache's buffer from now on, none
+@@ -12966,7 +13000,7 @@
+                 break;
+             }
+             if !state.deferring(block)
+-                && let Some(pieces) = state.reserved.remove(&block)
++                && let Some(pieces) = state.reserved.remove(&(block, Way::In))
+             {
+                 state.give_back(pieces);
+             }
+@@ -13195,9 +13229,9 @@
+             // Keep the idle ones with this fill while the lock is let go of to make the rest.
+             // As at a begin, a piece the platform refuses is left to the copy.
+             let lacking = state.lacking(block, Way::In);
+-            pieces = state.reserved.remove(&block).unwrap_or_default();
++            pieces = state.reserved.remove(&(block, Way::In)).unwrap_or_default();
+             if let Some((lens, first)) = lacking {
+-                let (spares, timed) = (Arc::clone(&state.spares), state.staged.clone());
++                let (spares, timed) = (Arc::clone(&state.fill_spares), state.staged.clone());
+                 let made = state.unlocked(|| spares.pieces(device, &lens, first, timed.as_ref()));
+                 if let Ok(Some(made)) = made {
+                     pieces.extend(made);
+@@ -13209,7 +13243,7 @@
+         // The caller looks again. Where it makes no fill, or the platform refuses the fill
+         // before it takes its pieces, give them back as the lock is let go of.
+         if !pieces.is_empty() {
+-            state.left_over.entry(block).or_default().extend(pieces);
++            state.left_over.entry((block, Way::In)).or_default().extend(pieces);
+         }
+         pages.is_none_or(|then| copied(state).is_some_and(|now| Weak::ptr_eq(&now, &then)))
+     }
+@@ -13234,7 +13268,7 @@
+         // go of, and reserved for the block (the module doc, "Staged copies").
+         if state.fills_at(block, generation) {
+             if let Some((lens, first)) = state.lacking(block, Way::In) {
+-                reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
++                reserve_unlocked(&mut state, device, vec![(block, Way::In, lens, first)]);
+             }
+             self.wait_unmade(&mut state, &[block]);
+         } else {
+@@ -13278,7 +13312,7 @@
+             )));
+         }
+         let length = span.end - span.start;
+-        let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED)?;
++        let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED_WRITE_COMBINED)?;
+         let Some(buffer) = made.filter(|buffer| !buffer.contents().is_null()) else {
+             return Ok(Err(format!("no Shared buffer of {length} bytes")));
+         };
+@@ -14348,22 +14382,30 @@
+ fn reserve_unlocked<P: Platform>(
+     state: &mut Locked<'_, P>,
+     device: &P::Device,
+-    lacking: Vec<(u64, Vec<u64>, bool)>,
++    lacking: Vec<(u64, Way, Vec<u64>, bool)>,
+ ) {
+     if lacking.is_empty() {
+         return;
+     }
+-    let (spares, timed) = (Arc::clone(&state.spares), state.staged.clone());
+-    let made: Vec<(u64, Vec<Piece<P>>)> = state.unlocked(|| {
++    let (out_spares, in_spares, timed) = (
++        Arc::clone(&state.spares),
++        Arc::clone(&state.fill_spares),
++        state.staged.clone(),
++    );
++    let made: Vec<(u64, Way, Vec<Piece<P>>)> = state.unlocked(|| {
+         (lacking.into_iter())
+-            .filter_map(|(block, lens, first)| {
++            .filter_map(|(block, way, lens, first)| {
++                let spares = match way {
++                    Way::In => &in_spares,
++                    Way::Out => &out_spares,
++                };
+                 let pieces = spares.pieces(device, &lens, first, timed.as_ref());
+-                pieces.ok().flatten().map(|pieces| (block, pieces))
++                pieces.ok().flatten().map(|pieces| (block, way, pieces))
+             })
+             .collect()
+     });
+-    for (block, pieces) in made {
+-        state.reserved.entry(block).or_default().extend(pieces);
++    for (block, way, pieces) in made {
++        state.reserved.entry((block, way)).or_default().extend(pieces);
+     }
+ }
+ 
+@@ -14503,7 +14545,7 @@
+ }
+ 
+ /// Which way a copy goes: from the pages into the cache, or back.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ enum Way {
+     In,
+     Out,
+@@ -15639,6 +15681,8 @@
+     most: usize,
+     /// The longest piece a copy lays its bytes in ([`PIECE`]; shorter in the tests).
+     piece: u64,
++    /// Metal resource options passed to `new_scratch_buffer_of_length`.
++    options: u64,
+ }
+ 
+ /// The kept pieces no copy holds, and how many are kept in all: idle, held by a copy, or being
+@@ -15717,7 +15761,7 @@
+ }
+ 
+ impl<P: Platform> Spares<P> {
+-    fn new(cap: u64, piece: u64) -> Self {
++    fn new(cap: u64, piece: u64, options: u64) -> Self {
+         Spares {
+             kept: Arc::new(Mutex::new(Kept {
+                 idle: Vec::new(),
+@@ -15725,6 +15769,7 @@
+             })),
+             most: (cap / piece).to_usize(),
+             piece,
++            options,
+         }
+     }
+ 
+@@ -15757,14 +15802,14 @@
+             keeps
+         };
+         if !keeps {
+-            let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED)?;
++            let made = device.new_scratch_buffer_of_length(ON, length, self.options)?;
+             return Ok(made.map(|buffer| Piece {
+                 buffer: Some(buffer),
+                 home: None,
+             }));
+         }
+         let at = timed.map(|now| now());
+-        match device.new_scratch_buffer_of_length(ON, self.piece, STORAGE_SHARED) {
++        match device.new_scratch_buffer_of_length(ON, self.piece, self.options) {
+             Ok(Some(buffer)) => {
+                 if let (Some(now), Some(at)) = (timed, at) {
+                     spare_made(now().saturating_duration_since(at), self.piece);
+@@ -25741,7 +25786,7 @@
+     /// The two kept pieces idle again, none left reserved for the block.
+     fn shape_spares_back(r: &Rig) {
+         let state = r.dec.caches();
+-        assert_eq!(state.spares.held(), (vec![r.page / 2; 2], 2));
++        assert_eq!(state.fill_spares.held(), (vec![r.page / 2; 2], 2));
+         assert!(state.reserved.is_empty() && state.left_over.is_empty());
+     }
+ 
+@@ -26301,9 +26346,16 @@
+         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, true)]);
+         r.p.world().complete_all(CompleteOn::Caller);
+         assert_eq!(
+-            r.dec.caches().spares.held(),
++            r.dec.caches().fill_spares.held(),
+             (vec![piece, piece], 2),
+             "the fill's first two pieces kept, idle"
++        );
++        let spares = Arc::clone(&r.dec.caches().spares);
++        give_back(
++            spares
++                .pieces(&r.device, &[piece, piece], true, None)
++                .unwrap()
++                .unwrap(),
+         );
+         let cache = cache_id(&r);
+         let codes = [
+@@ -26455,6 +26507,13 @@
+             &[(BLOCK, 0, true), (BLOCK + 0x10000, 0, false)],
+         );
+         r.p.world().complete_all(CompleteOn::Caller);
++        let spares = Arc::clone(&r.dec.caches().spares);
++        give_back(
++            spares
++                .pieces(&r.device, &[2 * page, 2 * page], true, None)
++                .unwrap()
++                .unwrap(),
++        );
+         r
+     }
+ 
+@@ -26786,9 +26845,21 @@
+         // The fill's first two pieces are the kept ones; one is held aside, as a copy in flight
+         // holds it, and the download's copy, of three pieces' bytes, circulates two.
+         assert_eq!(
++            r.dec.caches().fill_spares.held(),
++            (vec![piece, piece], 2),
++            "the fill's pieces kept"
++        );
++        let spares = Arc::clone(&r.dec.caches().spares);
++        give_back(
++            spares
++                .pieces(&r.device, &[piece, piece], true, None)
++                .unwrap()
++                .unwrap(),
++        );
++        assert_eq!(
+             r.dec.caches().spares.held(),
+             (vec![piece, piece], 2),
+-            "the fill's pieces kept"
++            "the download's pieces kept"
+         );
+         let aside = (r.dec.caches().spares.take(piece)).expect("an idle kept piece");
+         let locked = counted(PIECE_MAKES_LOCKED);
+@@ -26826,7 +26897,7 @@
+         let pages = piece / page;
+         r.dec.surface_caches.set_staging_piece(piece);
+         queues(&mut r);
+-        let spares = Arc::clone(&r.dec.caches().spares);
++        let spares = Arc::clone(&r.dec.caches().fill_spares);
+         give_back(
+             spares
+                 .pieces(&r.device, &[piece, piece], true, None)
+@@ -26880,13 +26951,13 @@
+             .unwrap();
+         give_back(vec![pieces.remove(0)]);
+         let mut state = r.dec.caches();
+-        state.reserved.insert(BLOCK, pieces);
++        state.reserved.insert((BLOCK, Way::Out), pieces);
+         let lacking = state.reserve_pieces(vec![
+             (BLOCK, vec![page, piece], true),
+             (BLOCK + 1, vec![piece + page, page], false),
+             (BLOCK + 2, vec![piece], true),
+             (BLOCK + 3, vec![2 * page], true),
+-        ]);
++        ], Way::Out);
+         assert_eq!(
+             lacking,
+             vec![
+@@ -26894,7 +26965,7 @@
+                 (BLOCK + 3, vec![2 * page], true)
+             ]
+         );
+-        assert_eq!(state.reserved[&(BLOCK + 2)].len(), 1);
++        assert_eq!(state.reserved[&(BLOCK + 2, Way::Out)].len(), 1);
+     }
+ 
+     /// What a reservation of [`reserved_with_idle`] did, its lengths in pages.
+@@ -26932,11 +27003,11 @@
+         let wants = (wants.iter())
+             .map(|&(block, lens)| (block, lens.iter().map(|l| l * page).collect(), true))
+             .collect();
+-        let left = state.reserve_pieces(wants);
++        let left = state.reserve_pieces(wants, Way::Out);
+         let now = counts();
+         let in_pages = |lens: Vec<u64>| lens.into_iter().map(|l| l / page).collect::<Vec<u64>>();
+         let mut reserved = Vec::new();
+-        for (&block, pieces) in &state.reserved {
++        for (&(block, _), pieces) in &state.reserved {
+             let lens = pieces.iter().map(|p| p.length()).collect();
+             reserved.push((block, in_pages(lens)));
+         }
+-- 
+2.45.0
