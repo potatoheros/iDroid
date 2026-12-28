@@ -622,7 +622,42 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              Ok(Some(buffer)) => {
                  if let (Some(now), Some(at)) = (timed, at) {
                      spare_made(now().saturating_duration_since(at), self.piece);
-@@ -25075,7 +25130,7 @@
+@@ -24356,9 +24411,9 @@
+         let filled = copies(&r.p.call_log().since(mark));
+         assert_eq!(filled.len(), 1);
+         assert_eq!(filled[0].1, cache, "into the cache");
+-        assert_eq!(
++        assert_ne!(
+             filled[0].0, out[0].1,
+-            "the download's staging buffer, a spare once its command buffer completed"
++            "fills and downloads keep separate staging pools (write-combined vs cached)"
+         );
+         assert_eq!(
+             buffer_bytes(&r, filled[0].0, None)[..written.len()],
+@@ -24489,13 +24544,16 @@
+         let out = copies(&r.p.call_log().since(out_mark));
+         assert_eq!(out.len(), 1);
+         assert_eq!(out[0].0, cache, "out of the cache");
++        assert_ne!(
++            out[0].1, filled[0].0,
++            "downloads use their own cached staging pool, separate from fills"
++        );
+         assert_eq!(
+-            out[0].1, filled[0].0,
+-            "the fill's staging buffer, a spare once its command buffer completed"
+-        );
+-        assert!(
+-            !(r.p.call_log().sels_since(out_mark)).contains(&SCRATCH_BUFFER),
+-            "no buffer made"
++            (r.p.call_log().sels_since(out_mark).into_iter())
++                .filter(|&s| s == SCRATCH_BUFFER)
++                .count(),
++            1,
++            "one download spare made"
+         );
+         buffer_bytes(&r, out[0].1, Some(0xc3));
+         assert!(!done.load(Ordering::SeqCst), "not before the copy is done");
+@@ -25075,7 +25133,7 @@
          let caches = Arc::clone(&r.dec.surface_caches);
          let length = r.page;
          let page = HostPtr::from_addr(ram_at(&r, 1, 1).start);
@@ -631,7 +666,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          // A read of page 1 owed under `state`, the page's bytes set to `byte` first: its piece,
          // and what lands as it is made.
          let owe = |state: &mut Locked<'_, FakePlatform>, byte: u8| {
-@@ -25470,7 +25525,7 @@
+@@ -25470,7 +25528,7 @@
          let r = rig(8);
          let page = r.page;
          let piece = 2 * page;
@@ -640,7 +675,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let tick = Arc::new(AtomicU64::new(0));
          let now: Now =
              Arc::new(move || MonoTime::from_nanos(tick.fetch_add(1000, Ordering::SeqCst)));
-@@ -25741,7 +25796,7 @@
+@@ -25741,7 +25799,7 @@
      /// The two kept pieces idle again, none left reserved for the block.
      fn shape_spares_back(r: &Rig) {
          let state = r.dec.caches();
@@ -649,7 +684,18 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          assert!(state.reserved.is_empty() && state.left_over.is_empty());
      }
  
-@@ -26301,9 +26356,16 @@
+@@ -26245,8 +26303,8 @@
+         );
+         assert_eq!(
+             (calls.iter()).filter(|c| c.sel == SCRATCH_BUFFER).count(),
+-            0,
+-            "the two spares of the fill's, circulated: none made"
++            2,
++            "two download spares allocated separately from fill's write-combined spares"
+         );
+         // The third round is committed once the first's bytes are in the pages, into its piece.
+         let mut k = 0;
+@@ -26301,9 +26359,16 @@
          use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, true)]);
          r.p.world().complete_all(CompleteOn::Caller);
          assert_eq!(
@@ -667,7 +713,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          );
          let cache = cache_id(&r);
          let codes = [
-@@ -26455,6 +26517,13 @@
+@@ -26455,6 +26520,13 @@
              &[(BLOCK, 0, true), (BLOCK + 0x10000, 0, false)],
          );
          r.p.world().complete_all(CompleteOn::Caller);
@@ -681,7 +727,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          r
      }
  
-@@ -26786,9 +26855,21 @@
+@@ -26786,9 +26858,21 @@
          // The fill's first two pieces are the kept ones; one is held aside, as a copy in flight
          // holds it, and the download's copy, of three pieces' bytes, circulates two.
          assert_eq!(
@@ -704,7 +750,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          );
          let aside = (r.dec.caches().spares.take(piece)).expect("an idle kept piece");
          let locked = counted(PIECE_MAKES_LOCKED);
-@@ -26826,7 +26907,7 @@
+@@ -26826,7 +26910,7 @@
          let pages = piece / page;
          r.dec.surface_caches.set_staging_piece(piece);
          queues(&mut r);
@@ -713,7 +759,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          give_back(
              spares
                  .pieces(&r.device, &[piece, piece], true, None)
-@@ -26880,13 +26961,13 @@
+@@ -26880,13 +26964,13 @@
              .unwrap();
          give_back(vec![pieces.remove(0)]);
          let mut state = r.dec.caches();
@@ -729,7 +775,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          assert_eq!(
              lacking,
              vec![
-@@ -26894,7 +26975,7 @@
+@@ -26894,7 +26978,7 @@
                  (BLOCK + 3, vec![2 * page], true)
              ]
          );
@@ -738,7 +784,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      }
  
      /// What a reservation of [`reserved_with_idle`] did, its lengths in pages.
-@@ -26932,11 +27013,11 @@
+@@ -26932,11 +27016,11 @@
          let wants = (wants.iter())
              .map(|&(block, lens)| (block, lens.iter().map(|l| l * page).collect(), true))
              .collect();
