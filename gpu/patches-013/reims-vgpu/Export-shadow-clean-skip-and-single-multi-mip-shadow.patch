@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: potatoheros <162806807+potatoheros@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:45:00 +0800
+Subject: [PATCH] Export shadow-clean skip and single/multi-mip shadow copy
+ metrics
+
+Fold rt-shadow-clean-skips, rt-shadow-copy-single-mip, and
+rt-shadow-copy-multi-mip into the periodic degradation counts line.
+
+Upstream-Status: Pending
+Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
+---
+ .../src/rt_platform/device.rs                 | 29 ++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index a4155aa7a276b9c7fcb26e39555a2672d1e5093e..af7b10e3c04b2aaa50dff0fa22ea3ddc89a16454 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1373,6 +1373,9 @@ pub const SPARSE_BINDS_CODE: &str = "rt-sparse-binds";
+ /// pass takes first on a device without the attachment feedback loop
+ /// (`Metrics::attachment_read_copies`), an amount on the counts line ([`fold_metrics`]).
+ pub const ATTACHMENT_READ_COPIES_CODE: &str = "rt-attachment-read-copies";
++pub const SHADOW_CLEAN_SKIPS_CODE: &str = "rt-shadow-clean-skips";
++pub const SHADOW_COPY_SINGLE_MIP_CODE: &str = "rt-shadow-copy-single-mip";
++pub const SHADOW_COPY_MULTI_MIP_CODE: &str = "rt-shadow-copy-multi-mip";
+ 
+ /// The code of the bytes of those copies (`Metrics::attachment_read_copy_bytes`), an amount on
+ /// the counts line ([`fold_metrics`]).
+@@ -1618,7 +1621,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+ /// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 150;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 153;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2267,6 +2270,9 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         ),
+         (SPARSE_BINDS_CODE, m.sparse_binds),
+         (ATTACHMENT_READ_COPIES_CODE, m.attachment_read_copies),
++        (SHADOW_CLEAN_SKIPS_CODE, m.shadow_clean_skips),
++        (SHADOW_COPY_SINGLE_MIP_CODE, m.shadow_copy_single_mip),
++        (SHADOW_COPY_MULTI_MIP_CODE, m.shadow_copy_multi_mip),
+         (
+             ATTACHMENT_READ_COPY_BYTES_CODE,
+             m.attachment_read_copy_bytes,
+@@ -5553,6 +5559,27 @@ mod tests {
+         );
+     }
+ 
++
++    #[test]
++    fn shadow_diag_metrics_fold_by_their_rise() {
++        let codes = [SHADOW_CLEAN_SKIPS_CODE, SHADOW_COPY_SINGLE_MIP_CODE, SHADOW_COPY_MULTI_MIP_CODE];
++        let counts = || {
++            let all = crate::answer::degradation_counts();
++            codes.map(|code| all.iter().find(|(c, _)| c == code).map_or(0, |&(_, n)| n))
++        };
++        let before = counts();
++        let mut m = rt::Metrics::default();
++        let mut folded = [0; FOLDED_METRICS];
++        m.shadow_clean_skips = 11;
++        m.shadow_copy_single_mip = 22;
++        m.shadow_copy_multi_mip = 33;
++        fold(&mut folded, folded_counts(&m));
++        fold(&mut folded, folded_counts(&m));
++        m.shadow_clean_skips += 4;
++        fold(&mut folded, folded_counts(&m));
++        assert_eq!(std::array::from_fn::<_, 3, _>(|i| counts()[i] - before[i]), [15, 22, 33]);
++    }
++
+     /// Coherence call durations are cumulative wall time, folded once per rise.
+     #[test]
+     fn coherence_call_nanos_fold_by_their_rise() {
