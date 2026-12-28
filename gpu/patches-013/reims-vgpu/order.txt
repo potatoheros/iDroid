@@ -1,0 +1,3 @@
+Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
+Use-write-combined-staging-for-surface-fills-and-exp.patch
+Export-shadow-clean-skip-and-single-multi-mip-shadow.patch
