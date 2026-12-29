@@ -530,11 +530,10 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          if state.lacks(block) && state.pending(block, false) == 0 && !state.deferring(block) {
              // Keep the idle ones with this fill while the lock is let go of to make the rest.
              // As at a begin, a piece the platform refuses is left to the copy.
--            let lacking = state.lacking(block, Way::In);
--            pieces = state.reserved.remove(&block).unwrap_or_default();
 +            state.ensure_fill_pool(device);
 +            let key = state.way_key(Way::In);
-+            let lacking = state.lacking(block, key);
+             let lacking = state.lacking(block, Way::In);
+-            pieces = state.reserved.remove(&block).unwrap_or_default();
 +            pieces = state.reserved.remove(&(block, key)).unwrap_or_default();
              if let Some((lens, first)) = lacking {
 -                let (spares, timed) = (Arc::clone(&state.spares), state.staged.clone());
@@ -556,11 +555,10 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          // The pieces its staged fill would make for want of a spare are made with the lock let
          // go of, and reserved for the block (the module doc, "Staged copies").
          if state.fills_at(block, generation) {
--            if let Some((lens, first)) = state.lacking(block, Way::In) {
--                reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
 +            state.ensure_fill_pool(device);
 +            let key = state.way_key(Way::In);
-+            if let Some((lens, first)) = state.lacking(block, key) {
+             if let Some((lens, first)) = state.lacking(block, Way::In) {
+-                reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
 +                reserve_unlocked(&mut state, device, vec![(block, key, lens, first)]);
              }
              self.wait_unmade(&mut state, &[block]);
