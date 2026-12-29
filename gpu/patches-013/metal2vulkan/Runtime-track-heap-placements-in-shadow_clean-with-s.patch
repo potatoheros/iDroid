@@ -1,27 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: potatoheros <162806807+potatoheros@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 17:45:00 +0800
-Subject: [PATCH] Runtime: track heap placements in shadow_clean with scoped
- invalidation
+Date: Tue, 29 Dec 2026 17:10:00 +0800
+Subject: [PATCH] Runtime: track heap placements in shadow_clean with scoped invalidation
 
 Replace blanket shadow_invalidate_all calls in Building::aliases and
 Building::record_overs with placement-overlap invalidation in alias_marks,
 and allow heap-placed non-buffer textures in shadow_clean (cap 64).
 
+Advance RUNTIME_VERSION from 2722 to 2723.
+
 Upstream-Status: Pending
 Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/alias.rs      | 49 ++++++++++++++++++
- crates/metal2vulkan-runtime/src/command.rs    | 50 ++++++++++++-------
- .../src/render_encoder.rs                     | 13 ++---
- crates/metal2vulkan-runtime/src/texture.rs    |  7 ++-
- 4 files changed, 90 insertions(+), 29 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
-index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..8ee1a7cd3a403fbef2b8e7912e7e80a4bc96f1b7 100644
 --- a/crates/metal2vulkan-runtime/src/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/alias.rs
-@@ -382,6 +382,19 @@ impl Placement {
+@@ -382,6 +382,19 @@
          std::ptr::from_ref(self) as usize
      }
  
@@ -41,7 +36,7 @@ index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..8ee1a7cd3a403fbef2b8e7912e7e80a4
      /// Its image's move from undefined is recorded, in the order the device's one queue runs it:
      /// it is unmoved no more, and leaves its heap's list.
      fn left_undefined(&self) {
-@@ -845,3 +858,39 @@ pub(crate) unsafe fn record(
+@@ -845,3 +858,39 @@
          count(Metric::HeapMoves);
      }
  }
@@ -82,10 +77,9 @@ index 5c7e02995e44f4d926f9954e6b0b1184e2ab0576..8ee1a7cd3a403fbef2b8e7912e7e80a4
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c52b45f21d 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -466,9 +466,10 @@ pub(crate) struct Building {
+@@ -466,9 +466,10 @@
      /// The indirect command buffers its commands use, until its commit, whose upload writes what
      /// the CPU set of their commands (`crate::encoded`).
      commands: Vec<IndirectCommandBuffer>,
@@ -99,7 +93,7 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
  }
  
  /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
-@@ -2508,9 +2509,6 @@ impl Building {
+@@ -2508,9 +2509,6 @@
          uses: &[(&Arc<Placement>, Use)],
          rendering: bool,
      ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
@@ -109,10 +103,11 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
          if !rendering && !self.last().signals.is_empty() {
              self.opens_look();
              self.split()?;
-@@ -2550,6 +2548,19 @@ impl Building {
+@@ -2549,6 +2547,19 @@
+             })
          }) {
              self.shadow_levels = None;
-         }
++        }
 +        if !self.shadow_clean.is_empty() {
 +            let has_writes = uses.iter().any(|(_, how)| *how == Use::Write);
 +            if has_writes || !moves.is_empty() {
@@ -125,11 +120,10 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
 +                    !aliased_write && !moved_self
 +                });
 +            }
-+        }
+         }
          moves
      }
- 
-@@ -3739,9 +3750,8 @@ impl Building {
+@@ -3739,9 +3750,8 @@
          if copies.is_empty() {
              return Ok(());
          }
@@ -141,7 +135,7 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
-@@ -3831,8 +3841,8 @@ impl Building {
+@@ -3831,8 +3841,8 @@
      pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
          self.shadow_clean
              .iter()
@@ -152,7 +146,7 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
      }
  
      /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
-@@ -3840,20 +3850,22 @@ impl Building {
+@@ -3840,20 +3850,22 @@
      pub(crate) fn shadow_record_clean(
          &mut self,
          hazard: u32,
@@ -180,7 +174,7 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
          };
          for area in iter {
              crate::shadow::keep(list, area);
-@@ -3867,7 +3879,7 @@ impl Building {
+@@ -3867,7 +3879,7 @@
  
      /// Invalidates all tracked shadow subresources for image `hazard`.
      pub(crate) fn shadow_invalidate_image(&mut self, hazard: u32) {
@@ -189,7 +183,7 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
              self.shadow_clean.swap_remove(pos);
          }
      }
-@@ -3879,8 +3891,8 @@ impl Building {
+@@ -3879,8 +3891,8 @@
          level: u32,
          layers: [u32; 2],
      ) {
@@ -201,10 +195,9 @@ index b48f73eec5c33f9eeefa7bb3f545357783046c9c..44eaff838bfb6bd4e2939f91e18f07c5
                  area.level != level || area.layers[1] <= layers[0] || layers[1] <= area.layers[0]
              });
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -350,9 +350,10 @@ struct Shadowed {
+@@ -350,9 +350,10 @@
      /// The pass resolves into the image: each end of its rendering may write it other than as
      /// its attachment.
      resolved: bool,
@@ -218,7 +211,7 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..7daec4a5f2c0335321cb12cdd70c14bd
      /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
      /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
      trackable: bool,
-@@ -4820,7 +4821,7 @@ impl RenderCommandEncoder {
+@@ -4820,7 +4821,7 @@
                          resolved,
                          placement: TextureObject::object(&target.texture)
                              .placement()
@@ -227,7 +220,7 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..7daec4a5f2c0335321cb12cdd70c14bd
                      });
                      self.shadowed.len() - 1
                  }
-@@ -5054,7 +5055,7 @@ impl RenderCommandEncoder {
+@@ -5054,7 +5055,7 @@
                              && r.attachment.layer < area.layers[1]
                      }))
              });
@@ -236,7 +229,7 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..7daec4a5f2c0335321cb12cdd70c14bd
          }
          Ok(())
      }
-@@ -9141,7 +9142,7 @@ impl RenderCommandEncoder {
+@@ -9141,7 +9142,7 @@
              [s] if s.held.pyramid != 0
                  && !(s.placement.is_some() && self.wrote_over(s.bytes.hazard)) =>
              {
@@ -246,10 +239,9 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..7daec4a5f2c0335321cb12cdd70c14bd
              _ => None,
          };
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 7753aded4d0c2e8c137f90772a843059a2d64ce9..48b90e3918550b6bbdab5e5dee9e66155995a0da 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -11314,11 +11314,10 @@ pub(crate) trait TextureObject {
+@@ -11360,11 +11360,10 @@
      }
  
      /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
@@ -264,3 +256,17 @@ index 7753aded4d0c2e8c137f90772a843059a2d64ce9..48b90e3918550b6bbdab5e5dee9e6615
      }
  
      /// Whether it reads through a swizzle other than each channel's own.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2722;
++pub const RUNTIME_VERSION: u32 = 2723;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.45.0
