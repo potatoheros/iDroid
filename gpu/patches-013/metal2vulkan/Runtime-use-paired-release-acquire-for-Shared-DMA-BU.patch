@@ -1,33 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: potatoheros <162806807+potatoheros@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 01:30:00 +0800
-Subject: [PATCH] Runtime: use paired release/acquire for Shared DMA-BUF
- textures
+Date: Tue, 29 Dec 2026 17:10:00 +0800
+Subject: [PATCH] Runtime: use paired release/acquire for Shared DMA-BUF textures
 
-Probe at device startup whether GPU buffer writes remain visible across
-a paired family->FOREIGN release, execution barrier, and FOREIGN->family
-acquire of the buffer range and a newly bound DMA_BUF_EXT image
-(oldLayout = GENERAL). When the probe passes, Shared DMA_BUF in-place
-textures use asynchronous Keep::ReleaseAcquire instead of synchronous
-Keep::Restore save/writeback copies and core.done.wait(). Coalesce
-overlapping/adjacent buffer barriers in Upload::home.
+Probe paired family->FOREIGN->family at a nonzero aligned offset with
+host-write and GPU-fill checks; preserve WHOLE_SIZE in merge_buffer_barriers;
+include HOST_WRITE in release barriers. Expose shared_dmabuf_imported().
 
 Advance RUNTIME_VERSION from 2720 to 2721.
 
 Upstream-Status: Pending
 Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/export.rs  | 354 ++++++++++++++++++++-
- crates/metal2vulkan-runtime/src/submit.rs  |  83 ++++-
- crates/metal2vulkan-runtime/src/texture.rs |  27 ++
- crates/metal2vulkan/src/cache/mod.rs       |   2 +-
- 4 files changed, 461 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb4017a5e1a66 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -130,6 +130,10 @@ pub(crate) struct Exports {
+@@ -130,6 +130,10 @@
      /// Vulkan memory type index so `gpu-host` / `ikernel` can map Shared pool blocks directly into
      /// guest processes without CPU copy-in / merge-back.
      shared_dmabuf: Option<SharedDmaBuf>,
@@ -38,7 +27,7 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
      /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
      /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
      /// keep the original non-exported Shared allocation behavior).
-@@ -267,12 +271,30 @@ impl Exports {
+@@ -267,12 +271,30 @@
              );
              None
          };
@@ -71,19 +60,25 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
              #[cfg(unix)]
              fd,
              #[cfg(unix)]
-@@ -313,6 +335,11 @@ impl Exports {
+@@ -311,6 +333,17 @@
+     /// Whether `MemoryClass::Shared` pool allocations can provide a CPU-mappable `DMA_BUF`.
+     pub(crate) fn shared_dmabuf(&self) -> bool {
          self.shared_dmabuf.is_some()
-     }
- 
++    }
++
++    /// Whether Shared `DMA_BUF` is supported (`Some(true)` for dma-heap import, `Some(false)` for export).
++    pub(crate) fn shared_dmabuf_imported(&self) -> Option<bool> {
++        self.shared_dmabuf.map(|m| matches!(m, SharedDmaBuf::DmaHeapImport(_)))
++    }
++
++
 +    /// Whether Shared `DMA_BUF` in-place textures may use paired `release -> acquire`.
 +    pub(crate) fn shared_dmabuf_rel_acq(&self) -> bool {
 +        self.shared_dmabuf_rel_acq
-+    }
-+
+     }
+ 
      /// Opts this device into backing `MemoryClass::Shared` pool allocations with `DMA_BUF` fds.
-     /// Returns `true` when the startup probe passed and the pool `DMA_BUF` mode is now enabled.
-     pub(crate) fn enable_shared_dmabuf(&self) -> bool {
-@@ -852,6 +879,329 @@ unsafe fn probe_dma_heap_shared_dmabuf(
+@@ -852,6 +885,347 @@
      ok.then_some(shared_memory_type)
  }
  
@@ -145,8 +140,8 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +    fds: &ash::khr::external_memory_fd::Device,
 +    queue_family: u32,
 +    queue: vk::Queue,
-+    _non_coherent_atom: u64,
-+    _shared_coherent: bool,
++    non_coherent_atom: u64,
++    shared_coherent: bool,
 +    modifiers: bool,
 +    mode: SharedDmaBuf,
 +) -> bool {
@@ -249,14 +244,18 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +        }
 +        if let Ok(image) = unsafe { device.create_image(&ici, None) } {
 +            let img_req = unsafe { device.get_image_memory_requirements(image) };
-+            if img_req.size <= LEN
++            let img_off = img_req.alignment.max(64);
++            if img_off.checked_add(img_req.size).is_some_and(|end| end <= LEN)
 +                && (img_req.memory_type_bits & (1u32 << mt)) != 0
-+                && unsafe { device.bind_image_memory(image, memory, 0) }.is_ok()
++                && unsafe { device.bind_image_memory(image, memory, img_off) }.is_ok()
 +            {
-+                ok = unsafe {
-+                    run_rel_acq_probe_cmd(
-+                        device, &mem_props, queue_family, queue, buffer, image, LEN, TEX_BYTES, PAT,
-+                    )
++                let mptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.ok();
++                let host_ok = mptr.is_none_or(|p| unsafe {
++                    run_rel_acq_probe_cmd(device, &mem_props, queue_family, queue, buffer, image, img_off, TEX_BYTES, PAT ^ 0x1111_2222, memory, p, LEN, non_coherent_atom, shared_coherent, true)
++                });
++                if let Some(_) = mptr { unsafe { device.unmap_memory(memory) }; }
++                ok = host_ok && unsafe {
++                    run_rel_acq_probe_cmd(device, &mem_props, queue_family, queue, buffer, image, img_off, TEX_BYTES, PAT, memory, std::ptr::null_mut(), LEN, non_coherent_atom, shared_coherent, false)
 +                };
 +            }
 +            unsafe { device.destroy_image(image, None) };
@@ -278,10 +277,22 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +    queue: vk::Queue,
 +    buffer: vk::Buffer,
 +    image: vk::Image,
-+    fill_bytes: u64,
++    offset: u64,
 +    read_bytes: u64,
 +    pat: u32,
++    memory: vk::DeviceMemory,
++    host_ptr: *mut std::ffi::c_void,
++    total_len: u64,
++    non_coherent_atom: u64,
++    shared_coherent: bool,
++    from_host: bool,
 +) -> bool {
++    if from_host && !host_ptr.is_null() {
++        let dst = unsafe { host_ptr.cast::<u8>().add(offset as usize).cast::<u32>() };
++        for i in 0..(read_bytes / 4) as usize { unsafe { std::ptr::write_volatile(dst.add(i), pat); } }
++        let hr = [probe_flush_range(memory, offset, read_bytes, total_len, non_coherent_atom)];
++        if !shared_coherent && unsafe { device.flush_mapped_memory_ranges(&hr) }.is_err() { return false; }
++    }
 +    let sbci = vk::BufferCreateInfo::default()
 +        .size(read_bytes)
 +        .usage(vk::BufferUsageFlags::TRANSFER_DST)
@@ -318,15 +329,15 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
 +                    if unsafe { device.begin_command_buffer(cb, &begin) }.is_ok() {
 +                        let rel = [vk::BufferMemoryBarrier2::default()
-+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
++                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
 +                            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
 +                            .dst_access_mask(vk::AccessFlags2::NONE)
 +                            .src_queue_family_index(queue_family)
 +                            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
 +                            .buffer(buffer)
-+                            .offset(0)
-+                            .size(fill_bytes)];
++                            .offset(offset)
++                            .size(read_bytes)];
 +                        let mid = [vk::MemoryBarrier2::default()
 +                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
 +                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
@@ -338,8 +349,8 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +                            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
 +                            .dst_queue_family_index(queue_family)
 +                            .buffer(buffer)
-+                            .offset(0)
-+                            .size(fill_bytes)];
++                            .offset(offset)
++                            .size(read_bytes)];
 +                        let acq_i = [vk::ImageMemoryBarrier2::default()
 +                            .src_stage_mask(vk::PipelineStageFlags2::NONE)
 +                            .src_access_mask(vk::AccessFlags2::NONE)
@@ -376,7 +387,9 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
 +                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
 +                            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
 +                        unsafe {
-+                            device.cmd_fill_buffer(cb, buffer, 0, fill_bytes, pat);
++                            if !from_host {
++                                device.cmd_fill_buffer(cb, buffer, offset, read_bytes, pat);
++                            }
 +                            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&rel));
 +                            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mid));
 +                            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&acq_b).image_memory_barriers(&acq_i));
@@ -414,10 +427,9 @@ index 8ad4353daf7cedd5b99c71ba5b2901b32f436e34..24a85ad3463f40fa6afa1e5319cdb401
  mod shared_dmabuf_tests {
      use super::{probe_flush_range, probe_staging_memory_type, SharedDmaBuf};
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index beff058759ebbb829d3ad3285e028b93a807b502..ee980ad7cd0326b7272ce8cc0704e6eacaa97384 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -646,13 +646,29 @@ impl Upload {
+@@ -646,13 +646,29 @@
              core.counters.count(Metric::UploadBarriers);
              core.counters.count_by(Metric::HomeMoves, home_moves(moves));
          };
@@ -449,7 +461,7 @@ index beff058759ebbb829d3ad3285e028b93a807b502..ee980ad7cd0326b7272ce8cc0704e6ea
          let zeroings: Vec<&Zeroing> = (homes.iter())
              .filter_map(|home| home.zero.as_ref())
              .collect();
-@@ -4720,3 +4736,66 @@ impl Upload {
+@@ -4720,3 +4736,79 @@
          }
      }
  }
@@ -472,10 +484,12 @@ index beff058759ebbb829d3ad3285e028b93a807b502..ee980ad7cd0326b7272ce8cc0704e6ea
 +        let same = last.buffer == next.buffer
 +            && last.src_queue_family_index == next.src_queue_family_index
 +            && last.dst_queue_family_index == next.dst_queue_family_index;
-+        let last_end = last.offset.saturating_add(last.size);
-+        let next_end = next.offset.saturating_add(next.size);
++        let last_whole = last.size == vk::WHOLE_SIZE;
++        let next_whole = next.size == vk::WHOLE_SIZE;
++        let last_end = if last_whole { u64::MAX } else { last.offset.saturating_add(last.size) };
++        let next_end = if next_whole { u64::MAX } else { next.offset.saturating_add(next.size) };
 +        if same && next.offset <= last_end {
-+            last.size = last_end.max(next_end).saturating_sub(last.offset);
++            last.size = if last_whole || next_whole { vk::WHOLE_SIZE } else { last_end.max(next_end).saturating_sub(last.offset) };
 +            last.src_stage_mask |= next.src_stage_mask;
 +            last.src_access_mask |= next.src_access_mask;
 +            last.dst_stage_mask |= next.dst_stage_mask;
@@ -515,12 +529,22 @@ index beff058759ebbb829d3ad3285e028b93a807b502..ee980ad7cd0326b7272ce8cc0704e6ea
 +        assert_eq!((v[1].buffer.as_raw(), v[1].src_queue_family_index), (1, 1));
 +        assert_eq!((v[2].buffer.as_raw(), v[2].offset, v[2].size), (2, 0, 64));
 +    }
++
++    #[test]
++    fn preserves_whole_size_at_nonzero_offset() {
++        let mk = |off, sz| vk::BufferMemoryBarrier2::default()
++            .buffer(vk::Buffer::from_raw(7)).src_queue_family_index(0).dst_queue_family_index(1)
++            .offset(off).size(sz);
++        let mut v = vec![mk(64, vk::WHOLE_SIZE), mk(128, 256)];
++        merge_buffer_barriers(&mut v);
++        assert_eq!(v.len(), 1);
++        assert_eq!((v[0].offset, v[0].size), (64, vk::WHOLE_SIZE));
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc447aca29 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1523,6 +1523,9 @@ pub(crate) struct Homing {
+@@ -1523,6 +1523,9 @@
      /// The move from the layout the image is made in: to its home layout, or to the transfer
      /// destination layout where the image is zeroed first.
      pub(crate) first: vk::ImageMemoryBarrier2<'static>,
@@ -530,7 +554,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
      /// In place over a dma-buf's import: the acquire of the import's buffer's range under the
      /// image, which goes in the barrier of `first`, the image's own acquire.
      pub(crate) buffer: Option<vk::BufferMemoryBarrier2<'static>>,
-@@ -1564,6 +1567,9 @@ enum Keep {
+@@ -1564,6 +1567,9 @@
      /// the foreign queue family (`VK_QUEUE_FAMILY_FOREIGN_EXT`), of the image from the general
      /// layout and of the range under it, in one barrier, so that both keep the bytes.
      Acquire,
@@ -540,7 +564,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
      /// Host memory's import (`Device::import_host_memory`), whose memory has no other side to
      /// acquire from: the move is between a copy of the range into `scratch` and a copy of it back
      /// ([`Restoring`]). `scratch` is a Private block of the runtime's, taken at the making, which
-@@ -1803,6 +1809,7 @@ impl Image {
+@@ -1803,6 +1809,7 @@
              let Some(imported) = &self.imported else {
                  return Some(Homing {
                      first,
@@ -548,14 +572,14 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
                      buffer: None,
                      zero: None,
                      restore: None,
-@@ -1818,6 +1825,18 @@ impl Image {
+@@ -1818,6 +1825,18 @@
              else {
                  let first = first.old_layout(self.home);
                  let family = self.core.family;
 +                let release = matches!(imported.keep, Keep::ReleaseAcquire).then(|| {
 +                    vk::BufferMemoryBarrier2::default()
-+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-+                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
++                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
 +                        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
 +                        .dst_access_mask(vk::AccessFlags2::NONE)
 +                        .src_queue_family_index(family)
@@ -567,7 +591,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
                  let acquire = vk::BufferMemoryBarrier2::default()
                      .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                      .dst_access_mask(every)
-@@ -1830,6 +1849,7 @@ impl Image {
+@@ -1830,6 +1849,7 @@
                      first: first
                          .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                          .dst_queue_family_index(family),
@@ -575,7 +599,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
                      buffer: Some(acquire),
                      zero: None,
                      restore: None,
-@@ -1852,6 +1872,7 @@ impl Image {
+@@ -1852,6 +1872,7 @@
                      .src_stage_mask(vk::PipelineStageFlags2::COPY)
                      .dst_stage_mask(vk::PipelineStageFlags2::COPY)
                      .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
@@ -583,7 +607,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
                  buffer: None,
                  zero: None,
                  restore: Some(Restoring {
-@@ -1883,6 +1904,7 @@ impl Image {
+@@ -1883,6 +1904,7 @@
                  .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                  .old_layout(first)
                  .new_layout(transfer),
@@ -591,7 +615,7 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
              buffer: None,
              zero: Some(Zeroing {
                  image: self.image,
-@@ -3383,6 +3405,11 @@ impl Device {
+@@ -3417,6 +3439,11 @@
              offset,
              size: span.unwrap_or(bytes),
              keep: match (laid, &named) {
@@ -604,10 +628,9 @@ index 4a387e2b8b931d9f76f6cc827146f61a1d068154..16e82d18d1897b5135aa96a7a1a9b2bc
                      Keep::Restore {
                          scratch: Mutex::new(None),
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index f45e395c9cba0082271c0300f4af7217982372f0..aca76a91767f79e10eda80472c75e9ee79950878 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+@@ -93,7 +93,7 @@
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
@@ -616,3 +639,5 @@ index f45e395c9cba0082271c0300f4af7217982372f0..aca76a91767f79e10eda80472c75e9ee
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.45.0
