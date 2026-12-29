@@ -69,6 +69,7 @@ jobs:
           cargo test -p metal2vulkan-runtime --lib shadow
           cargo test -p metal2vulkan-runtime --lib alias
           cargo check -p metal2vulkan-runtime --tests
+          cargo test -p metal2vulkan --lib cache
           cd "$PR_TREE/work/src/reims-vgpu"
           rustup toolchain install
           sudo apt-get update -qq && sudo apt-get install -y -qq \
@@ -83,6 +84,7 @@ jobs:
           cargo check -p reims-vgpu --tests --features testkit
           cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests:: -- --skip on_vulkan_a_fresh_cache_reads_zero_before_its_first_write --skip a_shape_not_made_in_place_logs_each_kind_of_its_why_once
           cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests::a_shape_not_made_in_place_logs_each_kind_of_its_why_once -- --exact --test-threads=1
+          cargo test -p reims-vgpu --lib --features testkit graphics::decode::surface_cache::tests::write_combined_fill_pool_stays_isolated_from_downloads -- --exact
       - name: Build Android arm64 libreims_vgpu.so
         run: |
           set -eu
@@ -95,6 +97,11 @@ jobs:
           scripts/gpu-sources.sh save metal2vulkan reims-vgpu
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
           ls -lh build/gpu/dist/lib/libreims_vgpu.so
+          git -C "$PR_TREE" config user.name "potatoheros"
+          git -C "$PR_TREE" config user.email "162806807+potatoheros@users.noreply.github.com"
+          git -C "$PR_TREE" add gpu/patches/metal2vulkan gpu/patches/reims-vgpu
+          git -C "$PR_TREE" commit -q -m "gpu: verify phase 2 patches hygiene" -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
+          python3 "$PR_TREE/scripts/check-pr-hygiene.py" --repo "$PR_TREE" --base "$V013_SHA" --head HEAD
       - name: Collect verified artifacts
         run: |
           set -eu
