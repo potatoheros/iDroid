@@ -1,25 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: potatoheros <162806807+potatoheros@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 17:45:00 +0800
+Date: Tue, 29 Dec 2026 17:10:00 +0800
 Subject: [PATCH] Runtime: add shadow reuse and PlaneLayout diagnostic counters
 
 Add ShadowCleanSkips, ShadowCopySingleMip, and ShadowCopyMultiMip metrics,
-and log up to 16 distinct OverCause::PlaneLayout fallback shapes once each.
+and gate rt-diag plane-layout stderr logs behind M2V_DIAG_PLANE_LAYOUT.
 
 Upstream-Status: Pending
 Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/counters.rs   | 26 ++++++++++++++++++-
- .../src/render_encoder.rs                     | 17 +++++++++++-
- crates/metal2vulkan-runtime/src/shadow.rs     | 10 +++++++
- crates/metal2vulkan-runtime/src/texture.rs    | 25 ++++++++++++++++++
- 4 files changed, 76 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f675642084cf3dfa 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
-@@ -524,10 +524,16 @@ pub(crate) enum Metric {
+@@ -524,10 +524,16 @@
      TexturesCopiedOverGone2To10,
      /// [`Metrics::textures_copied_over_gone_copied_over_10`].
      TexturesCopiedOverGoneOver10,
@@ -37,7 +31,7 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
  
  /// Every [`Metric`], in its order: each at its own index.
  const METRIC_ORDER: [Metric; METRICS] = [
-@@ -667,6 +673,9 @@ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -667,6 +673,9 @@
      Metric::TexturesCopiedOverGoneAtMostOnce,
      Metric::TexturesCopiedOverGone2To10,
      Metric::TexturesCopiedOverGoneOver10,
@@ -47,7 +41,7 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
  ];
  
  // Each metric of the order is at its own index.
-@@ -1445,6 +1454,9 @@ struct Atomics {
+@@ -1445,6 +1454,9 @@
      textures_copied_over_gone_at_most_once: AtomicU64,
      textures_copied_over_gone_2_to_10: AtomicU64,
      textures_copied_over_gone_over_10: AtomicU64,
@@ -57,7 +51,7 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
      tiled_fills: AtomicU64,
      tiled_fill_bytes: AtomicU64,
      /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
-@@ -1772,6 +1784,9 @@ impl Counters {
+@@ -1772,6 +1784,9 @@
              Metric::TexturesCopiedOverGoneAtMostOnce => &a.textures_copied_over_gone_at_most_once,
              Metric::TexturesCopiedOverGone2To10 => &a.textures_copied_over_gone_2_to_10,
              Metric::TexturesCopiedOverGoneOver10 => &a.textures_copied_over_gone_over_10,
@@ -67,7 +61,7 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
          }
      }
  
-@@ -3390,6 +3405,9 @@ impl Counters {
+@@ -3390,6 +3405,9 @@
              textures_copied_over_gone_copied_over_10: a
                  .textures_copied_over_gone_over_10
                  .load(Relaxed),
@@ -77,7 +71,7 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
              tiled_fills: a.tiled_fills.load(Relaxed),
              tiled_fill_bytes: a.tiled_fill_bytes.load(Relaxed),
              takes: part(Part::Take),
-@@ -4721,6 +4739,12 @@ pub struct Metrics {
+@@ -4721,6 +4739,12 @@
      /// [`textures_copied_over_gone_copied_at_most_once`]:
      ///     Self::textures_copied_over_gone_copied_at_most_once
      pub textures_copied_over_gone_copied_over_10: u64,
@@ -91,10 +85,9 @@ index 7c3a83873e669db9520b5546733d6ccf3eb5308a..c23fc1a0ee78c437b7e4c8e0f6756420
      pub over_copy_bytes: u64,
      /// Of [`over_copies`](Self::over_copies), those of a texture whose buffer's bytes are in an
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c161b415cf 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -357,6 +357,8 @@ struct Shadowed {
+@@ -357,6 +357,8 @@
      /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
      /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
      trackable: bool,
@@ -103,7 +96,7 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
  }
  
  impl Shadowed {
-@@ -4816,6 +4818,7 @@ impl RenderCommandEncoder {
+@@ -4816,6 +4818,7 @@
                          base_extent: target.texture.shadow_base_extent(),
                          held,
                          trackable,
@@ -111,7 +104,7 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
                          load_clears: target.clear_color().is_some(),
                          cleared,
                          resolved,
-@@ -4832,6 +4835,7 @@ impl RenderCommandEncoder {
+@@ -4832,6 +4835,7 @@
          // together: one copy's regions share no texel. Reuse one scratch buffer across shadows.
          let mut reading: Vec<(Area, bool)> = Vec::new();
          let mut planned: Vec<Vec<Planned>> = Vec::with_capacity(self.shadowed.len());
@@ -119,21 +112,20 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
          for (slot, s) in self.shadowed.iter_mut().enumerate() {
              reading.clear();
              for (read, &place) in reads.iter().zip(&places) {
-@@ -4841,9 +4845,12 @@ impl RenderCommandEncoder {
+@@ -4841,8 +4845,11 @@
              }
              planned.push(match reading.is_empty() {
                  true => Vec::new(),
 -                false => s.held.plan(&reading),
 +                false => s.held.plan_counting(&reading, &mut clean_skips),
              });
-         }
++        }
 +        if clean_skips > 0 {
 +            self.building().count_by(Metric::ShadowCleanSkips, clean_skips);
-+        }
+         }
          // The first draw plans one whole area per level of the view. A bit
          // names the image's level, so two views need not start or end alike.
-         // An image has at most 32 levels (its dimensions are u32, texture::shape).
-@@ -4882,6 +4889,7 @@ impl RenderCommandEncoder {
+@@ -4882,6 +4889,7 @@
          let (mut away, mut back, mut copies) = (Vec::new(), Vec::new(), Vec::new());
          let mut clears = Vec::new();
          let (mut count, mut copied_bytes) = (0, Copied::default());
@@ -141,7 +133,7 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
          let (untouched, render_area) = (!self.pass_drew, self.pass.area);
          // A copy of a level and layer the pass's load clears, before the rendering began, takes
          // the clear: the rendering begins first.
-@@ -4961,6 +4969,7 @@ impl RenderCommandEncoder {
+@@ -4961,6 +4969,7 @@
              if copied.is_empty() {
                  continue;
              }
@@ -149,7 +141,7 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
              let regions: Vec<vk::ImageCopy> = (copied.iter())
                  .map(|area| region(area, s.aspects))
                  .collect();
-@@ -5025,6 +5034,12 @@ impl RenderCommandEncoder {
+@@ -5025,6 +5034,12 @@
              building.count(Metric::OtherBarriers);
              building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
              core.counters.attachment_read_copied(count, &copied_bytes);
@@ -163,10 +155,9 @@ index 7daec4a5f2c0335321cb12cdd70c14bdc8ed5a32..a01c5f992d4df864d22cf65f1f46d5c1
              building.unordered().clear();
              Ok(())
 diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
-index a411895d8a04f7e6fd297d95341c3952034fc89b..96d21aad8ee31587355ab4bbcf9eb46ff3a0e3f5 100644
 --- a/crates/metal2vulkan-runtime/src/shadow.rs
 +++ b/crates/metal2vulkan-runtime/src/shadow.rs
-@@ -434,6 +434,13 @@ impl Held {
+@@ -434,6 +434,13 @@
      /// fragment's own pixel where both are, after a barrier where either is. The shadow holds
      /// every read from then, up to date where the copies reach.
      pub(crate) fn plan(&mut self, reads: &[(Area, bool)]) -> Vec<Planned> {
@@ -180,7 +171,7 @@ index a411895d8a04f7e6fd297d95341c3952034fc89b..96d21aad8ee31587355ab4bbcf9eb46f
          let new = self.moment();
          let mut copies = Vec::new();
          for &(read, own_pixel) in reads.iter().filter(|(read, _)| !read.is_empty()) {
-@@ -441,6 +448,9 @@ impl Held {
+@@ -441,6 +448,9 @@
                  .map(|held| read.past(held))
                  .min_by_key(Area::texels)
                  .unwrap_or(read);
@@ -191,20 +182,19 @@ index a411895d8a04f7e6fd297d95341c3952034fc89b..96d21aad8ee31587355ab4bbcf9eb46f
                  join(
                      &mut copies,
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index cd7c5e37940c01e9ce45b06070150d9e77791277..673654f4350dd6f607f9c97d4eb2f9ca8b29744c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3375,6 +3375,9 @@ impl Device {
+@@ -3408,6 +3408,9 @@
+         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
              if let Unplaced::Refuse = unplaced {
                  return Err(Error::Refused(Refusal::TextureNotInPlace { cause: *cause }));
-             }
++            }
 +            if let OverCause::PlaneLayout(pl_cause) = *cause {
 +                log_plane_layout_once(&d, named.place.offset, named.place.bytes_per_row, pl_cause);
-+            }
+             }
              named.form = Form::Copied(*cause);
              // A copied colour render target over a buffer on a tile-only device without the
-             // feedback loop or unified layouts keeps a sampleable GENERAL home layout (matching
-@@ -13586,6 +13589,28 @@ mod sampled_view_tests;
+@@ -13680,6 +13683,32 @@
  #[path = "tests/memoryless_transient.rs"]
  mod memoryless_transient_tests;
  
@@ -215,6 +205,10 @@ index cd7c5e37940c01e9ce45b06070150d9e77791277..673654f4350dd6f607f9c97d4eb2f9ca
 +    bytes_per_row: u64,
 +    cause: PlaneLayoutCause,
 +) {
++    static DIAG_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*DIAG_ON.get_or_init(|| std::env::var_os("M2V_DIAG_PLANE_LAYOUT").is_some()) {
++        return;
++    }
 +    type Key = (PixelFormat, u32, u32, u64, u64, PlaneLayoutCause);
 +    static SEEN: std::sync::OnceLock<Mutex<Vec<Key>>> = std::sync::OnceLock::new();
 +    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
@@ -233,3 +227,5 @@ index cd7c5e37940c01e9ce45b06070150d9e77791277..673654f4350dd6f607f9c97d4eb2f9ca
  #[cfg(test)]
  mod explicit_in_block_tests {
      use super::*;
+-- 
+2.45.0
