@@ -1,30 +1,36 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: potatoheros <162806807+potatoheros@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 01:30:00 +0800
-Subject: [PATCH] Use write-combined staging for surface fills and export flush
- breakdown
+Date: Tue, 29 Dec 2026 17:10:00 +0800
+Subject: [PATCH] Use write-combined staging conditionally and export flush breakdown
 
-Route MTLResourceCPUCacheModeWriteCombined scratch buffers through
-rt::Device::take_write_combined_block. Split IOSurface staged copy
-spares and reservations into isolated Way::In (write-combined fills)
-and Way::Out (cached downloads) pools so Way::In fills skip
-vkFlushMappedMemoryRanges without hurting Way::Out CPU read bandwidth.
-Also export rt-shared-{reach,retire,event,staging}-flushed-bytes in
-folded_counts for coherence attribution.
+Add GpuDevice::has_write_combined_staging() (default false) so SurfaceCaches
+splits Way::In/Way::Out staging pools only when a distinct host-coherent
+write-combined pool exists, preserving upstream single-pool tests and
+exporting rt-shared-{reach,retire,event,staging}-flushed-bytes.
 
 Upstream-Status: Pending
 Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
- .../src/rt_platform/buffer.rs                 |  13 +-
- .../src/rt_platform/device.rs                 |  44 ++-
- .../src/graphics/decode/surface_cache.rs      | 262 ++++++++++++------
- 3 files changed, 228 insertions(+), 91 deletions(-)
 
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -147,6 +147,11 @@
+         options: u64,
+     ) -> RaiseResult<Option<P::Buffer>> {
+         self.new_buffer_of_length(on, length, options)
++    }
++    /// Whether write-combined staging buffers (`MTLResourceCPUCacheModeWriteCombined`)
++    /// use a distinct host-coherent pool separate from cached download staging buffers.
++    fn has_write_combined_staging(&self) -> bool {
++        false
+     }
+     /// No Metal counterpart: a Private buffer as [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s,
+     /// the host's own, whose memory the platform may make only at its first use, as zeros
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 304a73a2b394146929fbd30f0422f2fc7db88aa8..0d86614d29992f41151e990452b8921bed5d0889 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -1190,7 +1190,18 @@ pub fn scratch_of_length(
+@@ -1377,7 +1377,18 @@
      let clock = crate::os::OsClock::new();
      let allocated = pool_allocations_here();
      let began = clock.now_mono();
@@ -45,10 +51,9 @@ index 304a73a2b394146929fbd30f0422f2fc7db88aa8..0d86614d29992f41151e990452b8921b
      let allocations = pool_allocations_here().wrapping_sub(allocated);
      let made = device.rt().new_buffer(block.id, 0, length, None);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 00c8729c40501f438df6e369a26fa0a7044caf77..a4155aa7a276b9c7fcb26e39555a2672d1e5093e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1096,6 +1096,14 @@ pub const SHARED_FLUSHES_CODE: &str = "rt-shared-flushes";
+@@ -1096,6 +1096,14 @@
  /// The code of the bytes those calls named, each range widened to whole multiples of the device's
  /// `nonCoherentAtomSize` (`Metrics::shared_flushed_bytes`).
  pub const SHARED_FLUSHED_BYTES_CODE: &str = "rt-shared-flushed-bytes";
@@ -63,7 +68,7 @@ index 00c8729c40501f438df6e369a26fa0a7044caf77..a4155aa7a276b9c7fcb26e39555a2672
  
  /// The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory
  /// (`Metrics::shared_invalidates`), an amount on the counts line ([`fold_metrics`]).
-@@ -1610,7 +1618,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+@@ -1610,7 +1618,7 @@
  /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
  /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
  /// settled them, and the coherence calls' wall time.
@@ -72,7 +77,7 @@ index 00c8729c40501f438df6e369a26fa0a7044caf77..a4155aa7a276b9c7fcb26e39555a2672
  
  /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
  /// a device was made.
-@@ -2298,6 +2306,10 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+@@ -2298,6 +2306,10 @@
          (OVER_COPIES_UNKEPT_KIND_CODE, m.over_copies_unkept_kind),
          (SHARED_FLUSHES_CODE, m.shared_flushes),
          (SHARED_FLUSHED_BYTES_CODE, m.shared_flushed_bytes),
@@ -83,7 +88,18 @@ index 00c8729c40501f438df6e369a26fa0a7044caf77..a4155aa7a276b9c7fcb26e39555a2672
          (SHARED_INVALIDATES_CODE, m.shared_invalidates),
          (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
          (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
-@@ -5511,6 +5523,36 @@ mod tests {
+@@ -3574,6 +3586,10 @@
+     /// A buffer over rt's import of the pages that hold `bytes` ([`buffer::over_host_memory`]);
+     /// nil where Metal or rt refuses it, counted, the deallocator then dropped unrun, as Metal
+     /// runs none for a buffer it does not make.
++    fn has_write_combined_staging(&self) -> bool {
++        self.rt.has_write_combined_staging()
++    }
++
+     fn new_buffer_over_host_memory(
+         &self,
+         on: OnFault,
+@@ -5511,6 +5527,36 @@
          assert_eq!(count() - before, 6_800_000);
      }
  
@@ -121,10 +137,9 @@ index 00c8729c40501f438df6e369a26fa0a7044caf77..a4155aa7a276b9c7fcb26e39555a2672
      #[test]
      fn coherence_call_nanos_fold_by_their_rise() {
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b70a7dce0 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -729,6 +729,9 @@ const ON: OnFault = OnFault::Return;
+@@ -729,6 +729,9 @@
  pub(crate) const STORAGE_PRIVATE: u64 = 2 << 4;
  /// `MTLResourceStorageModeShared`, in `MTLResourceOptions`.
  const STORAGE_SHARED: u64 = 0;
@@ -134,7 +149,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
  /// `MTLResourceStorageModeMask`.
  pub(crate) const STORAGE_MASK: u64 = 0xf << 4;
  
-@@ -2349,7 +2352,7 @@ impl<P: Platform> Reserve<P> {
+@@ -2349,7 +2352,7 @@
              .pieces(device, &self.lens, self.first, self.timed.as_ref());
          if let Ok(Some(pieces)) = made {
              let mut state = caches.lock();
@@ -143,18 +158,18 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          }
      }
  }
-@@ -4072,7 +4075,10 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+@@ -4072,7 +4075,10 @@
      /// [`Caches::set_staged`]), the platform's clock, which times the host's CPU's part of each.
      staged: Option<Now>,
      /// The staged copies' kept pieces (the module doc, "Staged copies").
 +    /// Kept pieces for `Way::Out` downloads (cached Shared, fast CPU reads).
      spares: Arc<Spares<P>>,
 +    /// Kept pieces for `Way::In` fills (write-combined/coherent where available, no flush).
-+    fill_spares: Arc<Spares<P>>,
++    fill_spares: Option<Arc<Spares<P>>>,
      /// Whether a download or a release may go straight from a cache's dirty shapes into its
      /// pages (the module doc, "Straight downloads"): always, but in a test of the copy through
      /// the buffer, which the caches make wherever a straight one does not go (a test's
-@@ -4081,12 +4087,12 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+@@ -4081,12 +4087,12 @@
      /// Pieces taken or made for a block's next staged copy with the caches' lock let go of, by
      /// block (the module doc, "Staged copies"): the copy takes them before an idle kept piece,
      /// and gives back what it leaves ([`Spares::pieces_from`]).
@@ -169,81 +184,87 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
      /// The scratch pieces given back under the lock ([`Self::give_back`]), and the imports of
      /// pages no shape lies in place over any more ([`Self::let_go_of_imports`]), let go of once it
      /// is let go of ([`Locked`]).
-@@ -4541,7 +4547,8 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -4541,7 +4547,8 @@
              aged_at: 0,
              aged: Vec::new(),
              staged: None,
 -            spares: Arc::new(Spares::new(SPARE_BYTES, PIECE)),
 +            spares: Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED)),
-+            fill_spares: Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED_WRITE_COMBINED)),
++            fill_spares: None,
              straight: true,
              reserved: HashMap::default(),
              left_over: HashMap::default(),
-@@ -8319,7 +8326,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8318,8 +8325,8 @@
+             // view, which needs no piece. A copy not made, its command buffer not committed,
              // leaves it lacking them still.
              let (lacks, changed) = (cache.lacks, cache.changed.clone());
-             // A view or runs: the host's CPU reads none of the pages.
+-            // A view or runs: the host's CPU reads none of the pages.
 -            let staging = (None, &self.spares, &mut Vec::new(), None);
-+            let staging = (None, &self.fill_spares, &mut Vec::new(), None);
++            self.ensure_fill_pool(device);
++            let staging = (None, self.spares_for(Way::In), &mut Vec::new(), None);
              let mut whole = refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &[])?;
              let view = match &cache.pages {
                  Some(CachePages::View(pages)) => Some(pages),
-@@ -8483,8 +8490,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8483,8 +8490,9 @@
          wait_for_users::<P>(&cb, &self.ends, cache)?;
          note_fill_waits(cache, asker, &self.held, &mut self.counts);
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::In);
++        self.ensure_fill_pool(device);
++        let in_key = self.way_key(Way::In);
++        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, in_key);
          // An image in place over the pages holds them already (the module doc of [`shapes`], "In
          // place").
          let every: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.in_place.is_none();
-@@ -8497,12 +8503,10 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8497,12 +8505,10 @@
              cache,
              (Way::In, block, straight.then_some(every)),
              &mut self.counts,
 -            (timed, &self.spares, &mut reserve),
-+            (timed, &self.fill_spares, &mut reserve),
++            (timed, self.spares_for(Way::In), &mut reserve),
              (None, Some(&mut read)),
          );
 -        if !reserve.is_empty() {
 -            self.left_over.insert(block, reserve);
 -        }
-+        put_left_over(&mut self.left_over, block, Way::In, reserve);
++        put_left_over(&mut self.left_over, block, in_key, reserve);
          let (staged, copied) = staged?;
          if let Some(staged) = staged {
              cb.add_completed_handler(ON, Box::new(move |_: CompletedInfo| staged.done()))?;
-@@ -8665,8 +8669,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8665,8 +8671,9 @@
          #[cfg(windows)]
          let planes = cache.shapes.iter().any(|s| s.plane && s.owed);
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::In);
++        self.ensure_fill_pool(device);
++        let in_key = self.way_key(Way::In);
++        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, in_key);
          let owed: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.owed;
          // Its staged read of the pages is made once the lock is let go of, before its command
          // buffer's commit ([`OwedRead`]).
-@@ -8679,7 +8682,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8679,7 +8686,7 @@
                      shapes::fill_clears::<P>(pass_of, &cb, &mut cache.shapes, owed, counts)?;
                  return Ok((Vec::new(), cleared));
              }
 -            let staging = (timed, &self.spares, &mut reserve);
-+            let staging = (timed, &self.fill_spares, &mut reserve);
++            let staging = (timed, self.spares_for(Way::In), &mut reserve);
              if straight {
                  // An image in place over the pages holds them already (the module doc of
                  // [`shapes`], "In place").
-@@ -8712,9 +8715,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8712,9 +8719,7 @@
              Ok((back, whole))
          };
          let filled = filled();
 -        if !reserve.is_empty() {
 -            self.left_over.insert(block, reserve);
 -        }
-+        put_left_over(&mut self.left_over, block, Way::In, reserve);
++        put_left_over(&mut self.left_over, block, in_key, reserve);
          let (back, whole) = filled?;
          #[cfg(windows)]
          if planes {
-@@ -9040,8 +9041,10 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9040,8 +9045,10 @@
              }
          }
          self.watched.0.lock().remove(&block);
@@ -256,7 +277,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          }
          Ok(gone)
      }
-@@ -9060,7 +9063,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9060,7 +9067,7 @@
      /// staged, or it would make none. A copy out that moves fewer bytes (the record narrows it)
      /// lays them in no more pieces, none longer.
      fn lacking(&mut self, block: u64, way: Way) -> Option<(Vec<u64>, bool)> {
@@ -265,21 +286,32 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          Some((lacking, first))
      }
  
-@@ -9069,6 +9072,13 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9069,6 +9076,24 @@
      /// ([`refill`], none where the copy moves none, [`SurfaceCache::moves_none_out`]), and
      /// whether it is the cache's first staged copy; `None` where its copies that way are not
      /// staged.
++    fn ensure_fill_pool(&mut self, device: &P::Device) {
++        if self.fill_spares.is_none() && device.has_write_combined_staging() {
++            let cap = (self.spares.most as u64) * self.spares.piece;
++            self.fill_spares = Some(Arc::new(Spares::new(cap, self.spares.piece, STORAGE_SHARED_WRITE_COMBINED)));
++        }
++    }
++
++    fn way_key(&self, way: Way) -> Way {
++        if self.fill_spares.is_some() { way } else { Way::Out }
++    }
++
 +    fn spares_for(&self, way: Way) -> &Arc<Spares<P>> {
-+        match way {
-+            Way::In => &self.fill_spares,
-+            Way::Out => &self.spares,
++        match (way, &self.fill_spares) {
++            (Way::In, Some(fill)) => fill,
++            _ => &self.spares,
 +        }
 +    }
 +
      fn staged_lens(&self, block: u64, way: Way) -> Option<(Vec<u64>, bool)> {
          let cache = self.by_block.get(&block)?;
          self.staged.as_ref()?;
-@@ -9122,18 +9132,30 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9122,18 +9147,40 @@
      /// So the kept pieces counted for a copy are its own while the lock is let go of to make what
      /// they lack: no other copy takes them meanwhile, and no other block's reservation counts
      /// them.
@@ -300,13 +332,25 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
 +            match target.iter_mut().find(|(b, _, _)| *b == block) {
                  Some((_, all, _)) => all.extend(lens),
 -                None => by_block.push((block, lens, first)),
-+                None => target.push((block, lens, first)),
-             }
-         }
+-            }
+-        }
 -        self.reserve_pieces(by_block)
++                None => target.push((block, lens, first)),
++            }
++        }
 +        let mut out = Vec::new();
-+        for (b, l, f) in self.reserve_pieces(by_in, Way::In) {
-+            out.push((b, Way::In, l, f));
++        let in_key = self.way_key(Way::In);
++        if in_key == Way::Out {
++            for (b, l, f) in by_in {
++                match by_out.iter_mut().find(|(ob, _, _)| *ob == b) {
++                    Some((_, all, _)) => all.extend(l),
++                    None => by_out.push((b, l, f)),
++                }
++            }
++        } else {
++            for (b, l, f) in self.reserve_pieces(by_in, in_key) {
++                out.push((b, in_key, l, f));
++            }
 +        }
 +        for (b, l, f) in self.reserve_pieces(by_out, Way::Out) {
 +            out.push((b, Way::Out, l, f));
@@ -315,7 +359,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
      }
  
      /// The lengths of `by_block` left to make, by block, in their copies' order: those neither
-@@ -9147,10 +9169,11 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9147,10 +9194,11 @@
      fn reserve_pieces(
          &mut self,
          mut by_block: Vec<(u64, Vec<u64>, bool)>,
@@ -328,7 +372,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
                  .map(|b| b.length())
                  .collect();
              lens.retain(|&length| {
-@@ -9171,7 +9194,8 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9171,7 +9219,8 @@
          let mut taken = 0;
          for slot in idle.iter_mut().take(fits) {
              let at = self.staged.as_ref().map(|now| now());
@@ -338,7 +382,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
                  break;
              };
              if let (Some(now), Some(at)) = (&self.staged, at) {
-@@ -9196,7 +9220,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9196,7 +9245,7 @@
              if let Some((i, j, _)) = picked {
                  let (block, lens, _) = &mut by_block[i];
                  lens.remove(j);
@@ -347,13 +391,15 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
              }
          }
          by_block.retain(|(_, lens, _)| !lens.is_empty());
-@@ -9390,26 +9414,25 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9390,26 +9439,28 @@
          wait_before::<P>(&cb, signal.as_ref())?;
          let users = wait_for_users::<P>(&cb, &self.ends, cache)?;
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        let mut reserve_in = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::In);
++        self.ensure_fill_pool(device);
++        let in_key = self.way_key(Way::In);
++        let mut reserve_in = (in_key != Way::Out).then(|| take_reserve(&mut self.reserved, &mut self.left_over, block, in_key)).unwrap_or_default();
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::Out);
          // A buffer that lacks the pages takes them first ("Straight fills"), so the copy moves
          // the pages' own bytes beside the shapes' writes; not for a copy that moves none or goes
@@ -365,10 +411,11 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
              Ok(Encoded::RECORDED)
          } else {
              let ahead = cache.shapes_ahead(&self.ends);
-+            let staging = (timed, &self.fill_spares, &mut reserve_in, Some(&mut read));
++            let use_in = if in_key != Way::Out { &mut reserve_in } else { &mut reserve };
++            let staging = (timed, self.spares_for(Way::In), use_in, Some(&mut read));
              refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &ahead)
          };
-+        put_left_over(&mut self.left_over, block, Way::In, reserve_in);
++        if in_key != Way::Out { put_left_over(&mut self.left_over, block, in_key, reserve_in); }
          let refilled = match refilled {
              Ok(refilled) => refilled,
              Err(raise) => {
@@ -379,7 +426,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
                  return Err(raise);
              }
          };
-@@ -9435,9 +9458,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9435,9 +9486,7 @@
          let (back, mut whole) = match back {
              Ok(back) => back,
              Err(raise) => {
@@ -390,7 +437,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
                  return Err(raise);
              }
          };
-@@ -9457,9 +9478,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9457,9 +9506,7 @@
              ),
              false => Ok((None, Encoded::REFUSED)),
          };
@@ -401,119 +448,139 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          let (mut staged, copied) = staged?;
          fold(&mut whole, copied);
          let whole = whole.recorded();
-@@ -9682,8 +9701,8 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9682,8 +9729,10 @@
              return Ok((Failure::OutOfMemory, Vec::new()));
          }
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        let mut reserve_in = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::In);
++        self.ensure_fill_pool(device);
++        let in_key = self.way_key(Way::In);
++        let mut reserve_in = (in_key != Way::Out).then(|| take_reserve(&mut self.reserved, &mut self.left_over, block, in_key)).unwrap_or_default();
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::Out);
          let mut stagings = Vec::new();
          let mut whole = Encoded::RECORDED;
          // The buffer takes the pages first where it lacks them, so the copy moves the pages' own
-@@ -9697,7 +9716,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9697,7 +9746,8 @@
              // A fill leaves the record whole where it copies nothing, as [`copy`]'s does.
              cache.changed = Changed::All;
              let ways = (Way::In, block, None);
 -            let staging = (timed, &self.spares, &mut reserve);
-+            let staging = (timed, &self.fill_spares, &mut reserve_in);
++            let use_in = if in_key != Way::Out { &mut reserve_in } else { &mut reserve };
++            let staging = (timed, self.spares_for(Way::In), use_in);
              match copy_on::<P>(
                  device,
                  blit,
-@@ -9757,9 +9776,8 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -9757,9 +9807,8 @@
              }
              cache.changed = changed;
          }
 -        if !reserve.is_empty() {
 -            self.left_over.insert(block, reserve);
 -        }
-+        put_left_over(&mut self.left_over, block, Way::In, reserve_in);
++        if in_key != Way::Out { put_left_over(&mut self.left_over, block, in_key, reserve_in); }
 +        put_left_over(&mut self.left_over, block, Way::Out, reserve);
          self.owed_reads.owe(block, None, read);
          copied?;
          self.counts.synchronized += 1;
-@@ -11463,12 +11481,14 @@ impl<P: Platform> Caches<P> {
+@@ -11463,12 +11512,13 @@
      /// Stages every cache's copies from now on (the module doc, "Staged copies"), the host's
      /// CPU's part of each timed by `now`: set once, at the device's make, before any cache.
      pub(crate) fn set_staged(&self, now: Now) {
 -        let spares = Arc::new(Spares::new(SPARE_BYTES, PIECE));
 +        let spares = Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED));
-+        let fill_spares = Arc::new(Spares::new(SPARE_BYTES, PIECE, STORAGE_SHARED_WRITE_COMBINED));
          let mut state = self.lock();
          state.staged = Some(now);
          let was = std::mem::replace(&mut state.spares, spares);
-+        let was_fill = std::mem::replace(&mut state.fill_spares, fill_spares);
++        let was_fill = state.fill_spares.take();
          drop(state);
 -        drop(was);
 +        drop((was, was_fill));
          self.staged.store(true, Ordering::Release);
      }
  
-@@ -11478,10 +11498,12 @@ impl<P: Platform> Caches<P> {
+@@ -11478,10 +11528,11 @@
      #[cfg(test)]
      pub(crate) fn set_staging_piece(&self, piece: u64) {
          let mut state = self.lock();
 -        let spares = Spares::new(TEST_SPARE_PIECES * piece, piece);
 +        let spares = Spares::new(TEST_SPARE_PIECES * piece, piece, STORAGE_SHARED);
-+        let fill_spares = Spares::new(TEST_SPARE_PIECES * piece, piece, STORAGE_SHARED_WRITE_COMBINED);
          let was = std::mem::replace(&mut state.spares, Arc::new(spares));
-+        let was_fill = std::mem::replace(&mut state.fill_spares, Arc::new(fill_spares));
++        let was_fill = state.fill_spares.is_some().then(|| state.fill_spares.replace(Arc::new(Spares::new(TEST_SPARE_PIECES * piece, piece, STORAGE_SHARED_WRITE_COMBINED)))).flatten();
          drop(state);
 -        drop(was);
 +        drop((was, was_fill));
      }
  
      /// Has every download and release copy through its cache's buffer from now on, none
-@@ -12966,7 +12988,7 @@ impl<P: Platform> Caches<P> {
+@@ -12862,6 +12913,7 @@
+         // A use whose encodes read its pages makes no fill (the module doc, "Encodes from the
+         // pages").
+         let video = reach.video && !reach.work;
++        state.ensure_fill_pool(device);
+         let fills: Vec<(u64, Way)> = (picked.iter())
+             .filter(|u| {
+                 let block = u.block_offset;
+@@ -12965,8 +13017,9 @@
+             if state.reserved.is_empty() {
                  break;
              }
++            let key = state.way_key(Way::In);
              if !state.deferring(block)
 -                && let Some(pieces) = state.reserved.remove(&block)
-+                && let Some(pieces) = state.reserved.remove(&(block, Way::In))
++                && let Some(pieces) = state.reserved.remove(&(block, key))
              {
                  state.give_back(pieces);
              }
-@@ -13195,9 +13217,9 @@ impl<P: Platform> Caches<P> {
+@@ -13194,10 +13247,12 @@
+         if state.lacks(block) && state.pending(block, false) == 0 && !state.deferring(block) {
              // Keep the idle ones with this fill while the lock is let go of to make the rest.
              // As at a begin, a piece the platform refuses is left to the copy.
-             let lacking = state.lacking(block, Way::In);
+-            let lacking = state.lacking(block, Way::In);
 -            pieces = state.reserved.remove(&block).unwrap_or_default();
-+            pieces = state.reserved.remove(&(block, Way::In)).unwrap_or_default();
++            state.ensure_fill_pool(device);
++            let key = state.way_key(Way::In);
++            let lacking = state.lacking(block, key);
++            pieces = state.reserved.remove(&(block, key)).unwrap_or_default();
              if let Some((lens, first)) = lacking {
 -                let (spares, timed) = (Arc::clone(&state.spares), state.staged.clone());
-+                let (spares, timed) = (Arc::clone(&state.fill_spares), state.staged.clone());
++                let (spares, timed) = (Arc::clone(state.spares_for(Way::In)), state.staged.clone());
                  let made = state.unlocked(|| spares.pieces(device, &lens, first, timed.as_ref()));
                  if let Ok(Some(made)) = made {
                      pieces.extend(made);
-@@ -13209,7 +13231,7 @@ impl<P: Platform> Caches<P> {
+@@ -13209,7 +13264,7 @@
          // The caller looks again. Where it makes no fill, or the platform refuses the fill
          // before it takes its pieces, give them back as the lock is let go of.
          if !pieces.is_empty() {
 -            state.left_over.entry(block).or_default().extend(pieces);
-+            state.left_over.entry((block, Way::In)).or_default().extend(pieces);
++            state.left_over.entry((block, state.way_key(Way::In))).or_default().extend(pieces);
          }
          pages.is_none_or(|then| copied(state).is_some_and(|now| Weak::ptr_eq(&now, &then)))
      }
-@@ -13234,7 +13256,7 @@ impl<P: Platform> Caches<P> {
+@@ -13233,8 +13288,10 @@
+         // The pieces its staged fill would make for want of a spare are made with the lock let
          // go of, and reserved for the block (the module doc, "Staged copies").
          if state.fills_at(block, generation) {
-             if let Some((lens, first)) = state.lacking(block, Way::In) {
+-            if let Some((lens, first)) = state.lacking(block, Way::In) {
 -                reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
-+                reserve_unlocked(&mut state, device, vec![(block, Way::In, lens, first)]);
++            state.ensure_fill_pool(device);
++            let key = state.way_key(Way::In);
++            if let Some((lens, first)) = state.lacking(block, key) {
++                reserve_unlocked(&mut state, device, vec![(block, key, lens, first)]);
              }
              self.wait_unmade(&mut state, &[block]);
          } else {
-@@ -13278,7 +13300,7 @@ impl<P: Platform> Caches<P> {
+@@ -13278,7 +13335,8 @@
              )));
          }
          let length = span.end - span.start;
 -        let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED)?;
-+        let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED_WRITE_COMBINED)?;
++        let opts = if device.has_write_combined_staging() { STORAGE_SHARED_WRITE_COMBINED } else { STORAGE_SHARED };
++        let made = device.new_scratch_buffer_of_length(ON, length, opts)?;
          let Some(buffer) = made.filter(|buffer| !buffer.contents().is_null()) else {
              return Ok(Err(format!("no Shared buffer of {length} bytes")));
          };
-@@ -14345,25 +14367,55 @@ impl<P: Platform> Drop for WritersHeld<P> {
+@@ -14345,25 +14403,55 @@
  /// with the caches' lock, `state`, let go of, and reserves them for their blocks
  /// ([`SurfaceCaches::reserved`]), so no copy makes them under it (the module doc, "Staged
  /// copies"). Pieces the platform raises at are left to their copy, which raises.
@@ -552,7 +619,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
 -    let made: Vec<(u64, Vec<Piece<P>>)> = state.unlocked(|| {
 +    let (out_spares, in_spares, timed) = (
 +        Arc::clone(&state.spares),
-+        Arc::clone(&state.fill_spares),
++        Arc::clone(state.spares_for(Way::In)),
 +        state.staged.clone(),
 +    );
 +    let made: Vec<(u64, Way, Vec<Piece<P>>)> = state.unlocked(|| {
@@ -576,7 +643,15 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
      }
  }
  
-@@ -14503,7 +14555,7 @@ fn signal_after<P: Platform>(
+@@ -14380,6 +14468,7 @@
+ ) -> bool {
+     let mut wants = wants.to_vec();
+     wants.extend(state.refills(device));
++    state.ensure_fill_pool(device);
+     let lacking = state.reserve_spares(&wants);
+     let any = !lacking.is_empty();
+     reserve_unlocked(state, device, lacking);
+@@ -14503,7 +14592,7 @@
  }
  
  /// Which way a copy goes: from the pages into the cache, or back.
@@ -585,7 +660,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
  enum Way {
      In,
      Out,
-@@ -15639,6 +15691,8 @@ struct Spares<P: Platform> {
+@@ -15639,6 +15728,8 @@
      most: usize,
      /// The longest piece a copy lays its bytes in ([`PIECE`]; shorter in the tests).
      piece: u64,
@@ -594,7 +669,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
  }
  
  /// The kept pieces no copy holds, and how many are kept in all: idle, held by a copy, or being
-@@ -15717,7 +15771,7 @@ impl<P: Platform> Drop for Piece<P> {
+@@ -15717,7 +15808,7 @@
  }
  
  impl<P: Platform> Spares<P> {
@@ -603,7 +678,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          Spares {
              kept: Arc::new(Mutex::new(Kept {
                  idle: Vec::new(),
-@@ -15725,6 +15779,7 @@ impl<P: Platform> Spares<P> {
+@@ -15725,6 +15816,7 @@
              })),
              most: (cap / piece).to_usize(),
              piece,
@@ -611,7 +686,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          }
      }
  
-@@ -15757,14 +15812,14 @@ impl<P: Platform> Spares<P> {
+@@ -15757,14 +15849,14 @@
              keeps
          };
          if !keeps {
@@ -628,41 +703,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
              Ok(Some(buffer)) => {
                  if let (Some(now), Some(at)) = (timed, at) {
                      spare_made(now().saturating_duration_since(at), self.piece);
-@@ -24356,9 +24411,9 @@ pub(super) mod tests {
-         let filled = copies(&r.p.call_log().since(mark));
-         assert_eq!(filled.len(), 1);
-         assert_eq!(filled[0].1, cache, "into the cache");
--        assert_eq!(
-+        assert_ne!(
-             filled[0].0, out[0].1,
--            "the download's staging buffer, a spare once its command buffer completed"
-+            "fills and downloads keep separate staging pools (write-combined vs cached)"
-         );
-         assert_eq!(
-             buffer_bytes(&r, filled[0].0, None)[..written.len()],
-@@ -24489,13 +24544,16 @@ pub(super) mod tests {
-         let out = copies(&r.p.call_log().since(out_mark));
-         assert_eq!(out.len(), 1);
-         assert_eq!(out[0].0, cache, "out of the cache");
--        assert_eq!(
-+        assert_ne!(
-             out[0].1, filled[0].0,
--            "the fill's staging buffer, a spare once its command buffer completed"
-+            "downloads use their own cached staging pool, separate from fills"
-         );
--        assert!(
--            !(r.p.call_log().sels_since(out_mark)).contains(&SCRATCH_BUFFER),
--            "no buffer made"
-+        assert_eq!(
-+            (r.p.call_log().sels_since(out_mark).into_iter())
-+                .filter(|&s| s == SCRATCH_BUFFER)
-+                .count(),
-+            1,
-+            "one download spare made"
-         );
-         buffer_bytes(&r, out[0].1, Some(0xc3));
-         assert!(!done.load(Ordering::SeqCst), "not before the copy is done");
-@@ -25075,7 +25133,7 @@ pub(super) mod tests {
+@@ -25075,7 +25167,7 @@
          let caches = Arc::clone(&r.dec.surface_caches);
          let length = r.page;
          let page = HostPtr::from_addr(ram_at(&r, 1, 1).start);
@@ -671,7 +712,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          // A read of page 1 owed under `state`, the page's bytes set to `byte` first: its piece,
          // and what lands as it is made.
          let owe = |state: &mut Locked<'_, FakePlatform>, byte: u8| {
-@@ -25470,7 +25528,7 @@ pub(super) mod tests {
+@@ -25470,7 +25562,7 @@
          let r = rig(8);
          let page = r.page;
          let piece = 2 * page;
@@ -680,104 +721,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          let tick = Arc::new(AtomicU64::new(0));
          let now: Now =
              Arc::new(move || MonoTime::from_nanos(tick.fetch_add(1000, Ordering::SeqCst)));
-@@ -25741,7 +25799,7 @@ pub(super) mod tests {
-     /// The two kept pieces idle again, none left reserved for the block.
-     fn shape_spares_back(r: &Rig) {
-         let state = r.dec.caches();
--        assert_eq!(state.spares.held(), (vec![r.page / 2; 2], 2));
-+        assert_eq!(state.fill_spares.held(), (vec![r.page / 2; 2], 2));
-         assert!(state.reserved.is_empty() && state.left_over.is_empty());
-     }
- 
-@@ -26245,8 +26303,8 @@ pub(super) mod tests {
-         );
-         assert_eq!(
-             (calls.iter()).filter(|c| c.sel == SCRATCH_BUFFER).count(),
--            0,
--            "the two spares of the fill's, circulated: none made"
-+            2,
-+            "two download spares allocated separately from fill's write-combined spares"
-         );
-         // The third round is committed once the first's bytes are in the pages, into its piece.
-         let mut k = 0;
-@@ -26269,8 +26327,8 @@ pub(super) mod tests {
-         let after = codes.map(counted);
-         assert_eq!(
-             [0, 1, 2, 3].map(|i| after[i] - before[i]),
--            [5, 2, 3, 0],
--            "five pieces taken, two of them spares; three made for the first copy, none after"
-+            [5, 0, 3, 2],
-+            "five pieces taken, none reused across fill/download pools; three made for the first fill, two for the first download"
-         );
-     }
- 
-@@ -26301,10 +26359,17 @@ pub(super) mod tests {
-         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, true)]);
-         r.p.world().complete_all(CompleteOn::Caller);
-         assert_eq!(
--            r.dec.caches().spares.held(),
-+            r.dec.caches().fill_spares.held(),
-             (vec![piece, piece], 2),
-             "the fill's first two pieces kept, idle"
-         );
-+        let spares = Arc::clone(&r.dec.caches().spares);
-+        give_back(
-+            spares
-+                .pieces(&r.device, &[piece, piece], true, None)
-+                .unwrap()
-+                .unwrap(),
-+        );
-         let cache = cache_id(&r);
-         let codes = [
-             PIECES_TAKEN,
-@@ -26455,6 +26520,13 @@ pub(super) mod tests {
-             &[(BLOCK, 0, true), (BLOCK + 0x10000, 0, false)],
-         );
-         r.p.world().complete_all(CompleteOn::Caller);
-+        let spares = Arc::clone(&r.dec.caches().spares);
-+        give_back(
-+            spares
-+                .pieces(&r.device, &[2 * page, 2 * page], true, None)
-+                .unwrap()
-+                .unwrap(),
-+        );
-         r
-     }
- 
-@@ -26786,10 +26858,22 @@ pub(super) mod tests {
-         // The fill's first two pieces are the kept ones; one is held aside, as a copy in flight
-         // holds it, and the download's copy, of three pieces' bytes, circulates two.
-         assert_eq!(
--            r.dec.caches().spares.held(),
-+            r.dec.caches().fill_spares.held(),
-             (vec![piece, piece], 2),
-             "the fill's pieces kept"
-         );
-+        let spares = Arc::clone(&r.dec.caches().spares);
-+        give_back(
-+            spares
-+                .pieces(&r.device, &[piece, piece], true, None)
-+                .unwrap()
-+                .unwrap(),
-+        );
-+        assert_eq!(
-+            r.dec.caches().spares.held(),
-+            (vec![piece, piece], 2),
-+            "the download's pieces kept"
-+        );
-         let aside = (r.dec.caches().spares.take(piece)).expect("an idle kept piece");
-         let locked = counted(PIECE_MAKES_LOCKED);
-         let mark = r.p.call_log().mark();
-@@ -26826,7 +26910,7 @@ pub(super) mod tests {
-         let pages = piece / page;
-         r.dec.surface_caches.set_staging_piece(piece);
-         queues(&mut r);
--        let spares = Arc::clone(&r.dec.caches().spares);
-+        let spares = Arc::clone(&r.dec.caches().fill_spares);
-         give_back(
-             spares
-                 .pieces(&r.device, &[piece, piece], true, None)
-@@ -26880,13 +26964,13 @@ pub(super) mod tests {
+@@ -26880,13 +26972,13 @@
              .unwrap();
          give_back(vec![pieces.remove(0)]);
          let mut state = r.dec.caches();
@@ -793,7 +737,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
          assert_eq!(
              lacking,
              vec![
-@@ -26894,7 +26978,7 @@ pub(super) mod tests {
+@@ -26894,7 +26986,7 @@
                  (BLOCK + 3, vec![2 * page], true)
              ]
          );
@@ -802,7 +746,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
      }
  
      /// What a reservation of [`reserved_with_idle`] did, its lengths in pages.
-@@ -26932,11 +27016,11 @@ pub(super) mod tests {
+@@ -26932,11 +27024,11 @@
          let wants = (wants.iter())
              .map(|&(block, lens)| (block, lens.iter().map(|l| l * page).collect(), true))
              .collect();
@@ -816,3 +760,38 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..8ad06b3399b632e816f814ef23b7ae6b
              let lens = pieces.iter().map(|p| p.length()).collect();
              reserved.push((block, in_pages(lens)));
          }
+@@ -28066,4 +28158,32 @@
+             "the later copy finished, its bytes copied"
+         );
+     }
++
++    /// When `fill_spares` is enabled (distinct write-combined pool), `Way::In` fills draw
++    /// `STORAGE_SHARED_WRITE_COMBINED` buffers from `fill_spares`, isolated from `Way::Out`
++    /// `STORAGE_SHARED` download buffers.
++    #[test]
++    fn write_combined_fill_pool_stays_isolated_from_downloads() {
++        let r = rig(4);
++        let piece = r.page;
++        let fill = Arc::new(Spares::<FakePlatform>::new(2 * piece, piece, STORAGE_SHARED_WRITE_COMBINED));
++        let down = Arc::new(Spares::<FakePlatform>::new(2 * piece, piece, STORAGE_SHARED));
++        let f_buf = fill.pieces(&r.device, &[piece], true, None).unwrap().unwrap();
++        let d_buf = down.pieces(&r.device, &[piece], true, None).unwrap().unwrap();
++        use reims_vgpu_vulkan::core::platform::resource::GpuResource as _;
++        let fb = f_buf[0].buffer.as_ref().unwrap();
++        let db = d_buf[0].buffer.as_ref().unwrap();
++        assert_eq!(fb.resource_options(), STORAGE_SHARED_WRITE_COMBINED);
++        assert_eq!(db.resource_options(), STORAGE_SHARED);
++        assert_ne!(fb.contents(), db.contents());
++        let mut state = r.dec.caches();
++        state.fill_spares = Some(Arc::clone(&fill));
++        assert_eq!(state.way_key(Way::In), Way::In);
++        assert_eq!(state.way_key(Way::Out), Way::Out);
++        assert!(Arc::ptr_eq(state.spares_for(Way::In), &fill));
++        assert!(Arc::ptr_eq(state.spares_for(Way::Out), &state.spares));
++        state.fill_spares = None;
++        assert_eq!(state.way_key(Way::In), Way::Out);
++        assert!(Arc::ptr_eq(state.spares_for(Way::In), &state.spares));
++    }
+ }
+-- 
+2.45.0
