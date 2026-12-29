@@ -200,8 +200,8 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              let (lacks, changed) = (cache.lacks, cache.changed.clone());
 -            // A view or runs: the host's CPU reads none of the pages.
 -            let staging = (None, &self.spares, &mut Vec::new(), None);
-+            self.ensure_fill_pool(device);
-+            let staging = (None, self.spares_for(Way::In), &mut Vec::new(), None);
++            ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
++            let staging = (None, spares_for_field(&self.fill_spares, &self.spares, Way::In), &mut Vec::new(), None);
              let mut whole = refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &[])?;
              let view = match &cache.pages {
                  Some(CachePages::View(pages)) => Some(pages),
@@ -211,8 +211,8 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        self.ensure_fill_pool(device);
-+        let in_key = self.way_key(Way::In);
++        ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
++        let in_key = way_key_field(&self.fill_spares, Way::In);
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, in_key);
          // An image in place over the pages holds them already (the module doc of [`shapes`], "In
          // place").
@@ -222,7 +222,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              (Way::In, block, straight.then_some(every)),
              &mut self.counts,
 -            (timed, &self.spares, &mut reserve),
-+            (timed, self.spares_for(Way::In), &mut reserve),
++            (timed, spares_for_field(&self.fill_spares, &self.spares, Way::In), &mut reserve),
              (None, Some(&mut read)),
          );
 -        if !reserve.is_empty() {
@@ -238,8 +238,8 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        self.ensure_fill_pool(device);
-+        let in_key = self.way_key(Way::In);
++        ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
++        let in_key = way_key_field(&self.fill_spares, Way::In);
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, in_key);
          let owed: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.owed;
          // Its staged read of the pages is made once the lock is let go of, before its command
@@ -249,7 +249,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  return Ok((Vec::new(), cleared));
              }
 -            let staging = (timed, &self.spares, &mut reserve);
-+            let staging = (timed, self.spares_for(Way::In), &mut reserve);
++            let staging = (timed, spares_for_field(&self.fill_spares, &self.spares, Way::In), &mut reserve);
              if straight {
                  // An image in place over the pages holds them already (the module doc of
                  // [`shapes`], "In place").
@@ -286,32 +286,26 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          Some((lacking, first))
      }
  
-@@ -9069,6 +9076,24 @@
+@@ -9069,6 +9076,18 @@
      /// ([`refill`], none where the copy moves none, [`SurfaceCache::moves_none_out`]), and
      /// whether it is the cache's first staged copy; `None` where its copies that way are not
      /// staged.
 +    fn ensure_fill_pool(&mut self, device: &P::Device) {
-+        if self.fill_spares.is_none() && device.has_write_combined_staging() {
-+            let cap = (self.spares.most as u64) * self.spares.piece;
-+            self.fill_spares = Some(Arc::new(Spares::new(cap, self.spares.piece, STORAGE_SHARED_WRITE_COMBINED)));
-+        }
++        ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
 +    }
 +
 +    fn way_key(&self, way: Way) -> Way {
-+        if self.fill_spares.is_some() { way } else { Way::Out }
++        way_key_field(&self.fill_spares, way)
 +    }
 +
 +    fn spares_for(&self, way: Way) -> &Arc<Spares<P>> {
-+        match (way, &self.fill_spares) {
-+            (Way::In, Some(fill)) => fill,
-+            _ => &self.spares,
-+        }
++        spares_for_field(&self.fill_spares, &self.spares, way)
 +    }
 +
      fn staged_lens(&self, block: u64, way: Way) -> Option<(Vec<u64>, bool)> {
          let cache = self.by_block.get(&block)?;
          self.staged.as_ref()?;
-@@ -9122,18 +9147,40 @@
+@@ -9122,18 +9141,40 @@
      /// So the kept pieces counted for a copy are its own while the lock is let go of to make what
      /// they lack: no other copy takes them meanwhile, and no other block's reservation counts
      /// them.
@@ -359,7 +353,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      }
  
      /// The lengths of `by_block` left to make, by block, in their copies' order: those neither
-@@ -9147,10 +9194,11 @@
+@@ -9147,10 +9188,11 @@
      fn reserve_pieces(
          &mut self,
          mut by_block: Vec<(u64, Vec<u64>, bool)>,
@@ -372,7 +366,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  .map(|b| b.length())
                  .collect();
              lens.retain(|&length| {
-@@ -9171,7 +9219,8 @@
+@@ -9171,7 +9213,8 @@
          let mut taken = 0;
          for slot in idle.iter_mut().take(fits) {
              let at = self.staged.as_ref().map(|now| now());
@@ -382,7 +376,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  break;
              };
              if let (Some(now), Some(at)) = (&self.staged, at) {
-@@ -9196,7 +9245,7 @@
+@@ -9196,7 +9239,7 @@
              if let Some((i, j, _)) = picked {
                  let (block, lens, _) = &mut by_block[i];
                  lens.remove(j);
@@ -391,14 +385,14 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              }
          }
          by_block.retain(|(_, lens, _)| !lens.is_empty());
-@@ -9390,26 +9439,28 @@
+@@ -9390,26 +9433,28 @@
          wait_before::<P>(&cb, signal.as_ref())?;
          let users = wait_for_users::<P>(&cb, &self.ends, cache)?;
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        self.ensure_fill_pool(device);
-+        let in_key = self.way_key(Way::In);
++        ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
++        let in_key = way_key_field(&self.fill_spares, Way::In);
 +        let mut reserve_in = (in_key != Way::Out).then(|| take_reserve(&mut self.reserved, &mut self.left_over, block, in_key)).unwrap_or_default();
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::Out);
          // A buffer that lacks the pages takes them first ("Straight fills"), so the copy moves
@@ -412,7 +406,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          } else {
              let ahead = cache.shapes_ahead(&self.ends);
 +            let use_in = if in_key != Way::Out { &mut reserve_in } else { &mut reserve };
-+            let staging = (timed, self.spares_for(Way::In), use_in, Some(&mut read));
++            let staging = (timed, spares_for_field(&self.fill_spares, &self.spares, Way::In), use_in, Some(&mut read));
              refill::<P>(device, &cb, cache, block, &mut self.counts, staging, &ahead)
          };
 +        if in_key != Way::Out { put_left_over(&mut self.left_over, block, in_key, reserve_in); }
@@ -426,7 +420,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  return Err(raise);
              }
          };
-@@ -9435,9 +9486,7 @@
+@@ -9435,9 +9480,7 @@
          let (back, mut whole) = match back {
              Ok(back) => back,
              Err(raise) => {
@@ -437,7 +431,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  return Err(raise);
              }
          };
-@@ -9457,9 +9506,7 @@
+@@ -9457,9 +9500,7 @@
              ),
              false => Ok((None, Encoded::REFUSED)),
          };
@@ -448,30 +442,30 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let (mut staged, copied) = staged?;
          fold(&mut whole, copied);
          let whole = whole.recorded();
-@@ -9682,8 +9729,10 @@
+@@ -9682,8 +9723,10 @@
              return Ok((Failure::OutOfMemory, Vec::new()));
          }
          let timed = self.staged.as_ref();
 -        let mut reserve = self.reserved.remove(&block).unwrap_or_default();
 -        reserve.extend(self.left_over.remove(&block).unwrap_or_default());
-+        self.ensure_fill_pool(device);
-+        let in_key = self.way_key(Way::In);
++        ensure_fill_pool_field(&mut self.fill_spares, &self.spares, device);
++        let in_key = way_key_field(&self.fill_spares, Way::In);
 +        let mut reserve_in = (in_key != Way::Out).then(|| take_reserve(&mut self.reserved, &mut self.left_over, block, in_key)).unwrap_or_default();
 +        let mut reserve = take_reserve(&mut self.reserved, &mut self.left_over, block, Way::Out);
          let mut stagings = Vec::new();
          let mut whole = Encoded::RECORDED;
          // The buffer takes the pages first where it lacks them, so the copy moves the pages' own
-@@ -9697,7 +9746,8 @@
+@@ -9697,7 +9740,8 @@
              // A fill leaves the record whole where it copies nothing, as [`copy`]'s does.
              cache.changed = Changed::All;
              let ways = (Way::In, block, None);
 -            let staging = (timed, &self.spares, &mut reserve);
 +            let use_in = if in_key != Way::Out { &mut reserve_in } else { &mut reserve };
-+            let staging = (timed, self.spares_for(Way::In), use_in);
++            let staging = (timed, spares_for_field(&self.fill_spares, &self.spares, Way::In), use_in);
              match copy_on::<P>(
                  device,
                  blit,
-@@ -9757,9 +9807,8 @@
+@@ -9757,9 +9801,8 @@
              }
              cache.changed = changed;
          }
@@ -483,7 +477,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          self.owed_reads.owe(block, None, read);
          copied?;
          self.counts.synchronized += 1;
-@@ -11463,12 +11512,13 @@
+@@ -11463,12 +11506,13 @@
      /// Stages every cache's copies from now on (the module doc, "Staged copies"), the host's
      /// CPU's part of each timed by `now`: set once, at the device's make, before any cache.
      pub(crate) fn set_staged(&self, now: Now) {
@@ -499,7 +493,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          self.staged.store(true, Ordering::Release);
      }
  
-@@ -11478,10 +11528,11 @@
+@@ -11478,10 +11522,11 @@
      #[cfg(test)]
      pub(crate) fn set_staging_piece(&self, piece: u64) {
          let mut state = self.lock();
@@ -513,7 +507,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      }
  
      /// Has every download and release copy through its cache's buffer from now on, none
-@@ -12862,6 +12913,7 @@
+@@ -12862,6 +12907,7 @@
          // A use whose encodes read its pages makes no fill (the module doc, "Encodes from the
          // pages").
          let video = reach.video && !reach.work;
@@ -521,7 +515,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let fills: Vec<(u64, Way)> = (picked.iter())
              .filter(|u| {
                  let block = u.block_offset;
-@@ -12965,8 +13017,9 @@
+@@ -12965,8 +13011,9 @@
              if state.reserved.is_empty() {
                  break;
              }
@@ -532,7 +526,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              {
                  state.give_back(pieces);
              }
-@@ -13194,10 +13247,12 @@
+@@ -13194,10 +13241,12 @@
          if state.lacks(block) && state.pending(block, false) == 0 && !state.deferring(block) {
              // Keep the idle ones with this fill while the lock is let go of to make the rest.
              // As at a begin, a piece the platform refuses is left to the copy.
@@ -548,16 +542,17 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
                  let made = state.unlocked(|| spares.pieces(device, &lens, first, timed.as_ref()));
                  if let Ok(Some(made)) = made {
                      pieces.extend(made);
-@@ -13209,7 +13264,7 @@
+@@ -13209,7 +13258,8 @@
          // The caller looks again. Where it makes no fill, or the platform refuses the fill
          // before it takes its pieces, give them back as the lock is let go of.
          if !pieces.is_empty() {
 -            state.left_over.entry(block).or_default().extend(pieces);
-+            state.left_over.entry((block, state.way_key(Way::In))).or_default().extend(pieces);
++            let lo_key = state.way_key(Way::In);
++            state.left_over.entry((block, lo_key)).or_default().extend(pieces);
          }
          pages.is_none_or(|then| copied(state).is_some_and(|now| Weak::ptr_eq(&now, &then)))
      }
-@@ -13233,8 +13288,10 @@
+@@ -13233,8 +13283,10 @@
          // The pieces its staged fill would make for want of a spare are made with the lock let
          // go of, and reserved for the block (the module doc, "Staged copies").
          if state.fills_at(block, generation) {
@@ -570,7 +565,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              }
              self.wait_unmade(&mut state, &[block]);
          } else {
-@@ -13278,7 +13335,8 @@
+@@ -13278,7 +13330,8 @@
              )));
          }
          let length = span.end - span.start;
@@ -580,10 +575,36 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let Some(buffer) = made.filter(|buffer| !buffer.contents().is_null()) else {
              return Ok(Err(format!("no Shared buffer of {length} bytes")));
          };
-@@ -14345,25 +14403,55 @@
+@@ -14345,25 +14398,81 @@
  /// with the caches' lock, `state`, let go of, and reserves them for their blocks
  /// ([`SurfaceCaches::reserved`]), so no copy makes them under it (the module doc, "Staged
  /// copies"). Pieces the platform raises at are left to their copy, which raises.
++fn ensure_fill_pool_field<P: Platform>(
++    fill: &mut Option<Arc<Spares<P>>>,
++    spares: &Spares<P>,
++    device: &P::Device,
++) {
++    if fill.is_none() && device.has_write_combined_staging() {
++        let cap = (spares.most as u64) * spares.piece;
++        *fill = Some(Arc::new(Spares::new(cap, spares.piece, STORAGE_SHARED_WRITE_COMBINED)));
++    }
++}
++
++fn way_key_field<P: Platform>(fill: &Option<Arc<Spares<P>>>, way: Way) -> Way {
++    if fill.is_some() { way } else { Way::Out }
++}
++
++fn spares_for_field<'a, P: Platform>(
++    fill: &'a Option<Arc<Spares<P>>>,
++    spares: &'a Arc<Spares<P>>,
++    way: Way,
++) -> &'a Arc<Spares<P>> {
++    match (way, fill) {
++        (Way::In, Some(fill)) => fill,
++        _ => spares,
++    }
++}
++
 +fn take_reserve<P: Platform>(
 +    reserved: &mut HashMap<(u64, Way), Vec<Piece<P>>>,
 +    left_over: &mut HashMap<(u64, Way), Vec<Piece<P>>>,
@@ -643,7 +664,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      }
  }
  
-@@ -14380,6 +14468,7 @@
+@@ -14380,6 +14489,7 @@
  ) -> bool {
      let mut wants = wants.to_vec();
      wants.extend(state.refills(device));
@@ -651,7 +672,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      let lacking = state.reserve_spares(&wants);
      let any = !lacking.is_empty();
      reserve_unlocked(state, device, lacking);
-@@ -14503,7 +14592,7 @@
+@@ -14503,7 +14613,7 @@
  }
  
  /// Which way a copy goes: from the pages into the cache, or back.
@@ -660,7 +681,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
  enum Way {
      In,
      Out,
-@@ -15639,6 +15728,8 @@
+@@ -15639,6 +15749,8 @@
      most: usize,
      /// The longest piece a copy lays its bytes in ([`PIECE`]; shorter in the tests).
      piece: u64,
@@ -669,7 +690,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
  }
  
  /// The kept pieces no copy holds, and how many are kept in all: idle, held by a copy, or being
-@@ -15717,7 +15808,7 @@
+@@ -15717,7 +15829,7 @@
  }
  
  impl<P: Platform> Spares<P> {
@@ -678,7 +699,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          Spares {
              kept: Arc::new(Mutex::new(Kept {
                  idle: Vec::new(),
-@@ -15725,6 +15816,7 @@
+@@ -15725,6 +15837,7 @@
              })),
              most: (cap / piece).to_usize(),
              piece,
@@ -686,7 +707,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          }
      }
  
-@@ -15757,14 +15849,14 @@
+@@ -15757,14 +15870,14 @@
              keeps
          };
          if !keeps {
@@ -703,7 +724,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              Ok(Some(buffer)) => {
                  if let (Some(now), Some(at)) = (timed, at) {
                      spare_made(now().saturating_duration_since(at), self.piece);
-@@ -25075,7 +25167,7 @@
+@@ -25075,7 +25188,7 @@
          let caches = Arc::clone(&r.dec.surface_caches);
          let length = r.page;
          let page = HostPtr::from_addr(ram_at(&r, 1, 1).start);
@@ -712,7 +733,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          // A read of page 1 owed under `state`, the page's bytes set to `byte` first: its piece,
          // and what lands as it is made.
          let owe = |state: &mut Locked<'_, FakePlatform>, byte: u8| {
-@@ -25470,7 +25562,7 @@
+@@ -25470,7 +25583,7 @@
          let r = rig(8);
          let page = r.page;
          let piece = 2 * page;
@@ -721,7 +742,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          let tick = Arc::new(AtomicU64::new(0));
          let now: Now =
              Arc::new(move || MonoTime::from_nanos(tick.fetch_add(1000, Ordering::SeqCst)));
-@@ -26880,13 +26972,13 @@
+@@ -26880,13 +26993,13 @@
              .unwrap();
          give_back(vec![pieces.remove(0)]);
          let mut state = r.dec.caches();
@@ -737,7 +758,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
          assert_eq!(
              lacking,
              vec![
-@@ -26894,7 +26986,7 @@
+@@ -26894,7 +27007,7 @@
                  (BLOCK + 3, vec![2 * page], true)
              ]
          );
@@ -746,7 +767,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
      }
  
      /// What a reservation of [`reserved_with_idle`] did, its lengths in pages.
-@@ -26932,11 +27024,11 @@
+@@ -26932,11 +27045,11 @@
          let wants = (wants.iter())
              .map(|&(block, lens)| (block, lens.iter().map(|l| l * page).collect(), true))
              .collect();
@@ -760,7 +781,7 @@ diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/rei
              let lens = pieces.iter().map(|p| p.length()).collect();
              reserved.push((block, in_pages(lens)));
          }
-@@ -28066,4 +28158,32 @@
+@@ -28066,4 +28179,32 @@
              "the later copy finished, its bytes copied"
          );
      }
