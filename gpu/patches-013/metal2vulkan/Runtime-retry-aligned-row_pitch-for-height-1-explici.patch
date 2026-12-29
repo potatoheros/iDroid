@@ -1,25 +1,40 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: potatoheros <162806807+potatoheros@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 17:45:00 +0800
-Subject: [PATCH] Runtime: retry aligned row_pitch for height-1 explicit
- DMA-BUF images
+Date: Tue, 29 Dec 2026 17:10:00 +0800
+Subject: [PATCH] Runtime: retry aligned row_pitch for height-1 and probe explicit alignment
 
-When creating a height-1 non-attachment Explicit::InBlock
-DRM_FORMAT_MOD_LINEAR image fails with INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
-retry power-of-two aligned row pitches (64/128/256/512) while keeping
-strict offset, row_pitch, and memory requirement checks.
+Retry power-of-two aligned row pitches for height-1 Explicit::InBlock
+DMA-BUF images and probe DRM_FORMAT_MOD_LINEAR row alignment in
+minimum_linear_texture_alignment() when LINEAR is unsupported.
+
+Advance RUNTIME_VERSION from 2723 to 2724.
 
 Upstream-Status: Pending
 Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/texture.rs | 141 ++++++++++++++++-----
- 1 file changed, 107 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e77791277 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -6729,20 +6729,10 @@ unsafe fn in_place_fit(
+@@ -2462,7 +2462,7 @@
+             }
+             answer = answer.max(linear_rounding(&rows, texel));
+         }
+-        let answer = answer.unwrap_or(16);
++        let answer = answer.max(shared_dmabuf_explicit_alignment(core, pixel_format)).unwrap_or(16);
+         lock(&core.linear_alignments).insert(pixel_format, answer);
+         Ok(answer)
+     }
+@@ -2508,7 +2508,7 @@
+             }
+             answer = answer.max(linear_rounding(&rows, texel));
+         }
+-        Ok(answer.unwrap_or(16))
++        Ok(answer.max(shared_dmabuf_explicit_alignment(core, pixel_format)).unwrap_or(16))
+     }
+ 
+     /// No Metal counterpart, as Metal makes every texture over a buffer in place:
+@@ -6775,20 +6775,10 @@
          Explicit::InBlock => {
              let device = &core.device;
              let mut list = plan.format_list();
@@ -42,7 +57,7 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
              let mut dedicated = vk::MemoryDedicatedRequirements::default();
              let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
              let of = vk::ImageMemoryRequirementsInfo2::default().image(image);
-@@ -6951,7 +6941,76 @@ unsafe fn explicit_image(
+@@ -6997,7 +6987,124 @@
      bind: Bind,
      unit: Option<CopyUnit>,
  ) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
@@ -54,6 +69,54 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
 +/// image when the driver refuses the caller's unaligned `bytes_per_row`. With only row 0,
 +/// `row_pitch` never offsets any texel address, and `unfit_explicit_in_block` still checks
 +/// `requirements.size` against the block and buffer bounds.
++/// Minimum row pitch accepted by `DRM_FORMAT_MOD_LINEAR` + `DMA_BUF_EXT` when `LINEAR` is
++/// unavailable for `Shared` `DMA_BUF` blocks, ensuring `minimum_linear_texture_alignment`
++/// reports the driver's real in-place row alignment (e.g. 64B on Mali-G925).
++fn shared_dmabuf_explicit_alignment(core: &Core, pixel_format: PixelFormat) -> Option<u64> {
++    let imported = core.exports.shared_dmabuf_imported()?;
++    let mut d = TextureDescriptor::new(TextureType::Type2D, pixel_format, 1, 3);
++    d.usage = TextureUsage::SHADER_READ;
++    let (shape, usage) = own_checks(&d).ok()?;
++    let plan = plan(core, &d, usage, &shape).ok()?;
++    let unit = plan.unit.filter(|unit| unit.block == [1, 1])?;
++    let lin = Laid::SharedDmaBuf { imported, explicit: false };
++    let exp = Laid::SharedDmaBuf { imported, explicit: true };
++    if laid_extent(core, &shape, &plan, lin).is_some()
++        || laid_extent(core, &shape, &plan, exp).is_none()
++    {
++        return None;
++    }
++    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
++    let mut list = plan.format_list();
++    let base = image_info(&d, &shape, &plan, &mut list);
++    let plane = vk::ImageSubresource {
++        aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
++        mip_level: 0,
++        array_layer: 0,
++    };
++    let min_bytes = u64::from(unit.bytes);
++    for candidate in [16u64, 32, 64, 128, 256] {
++        if candidate < min_bytes {
++            continue;
++        }
++        let planes = Some([vk::SubresourceLayout { offset: 0, size: 0, row_pitch: candidate, array_pitch: 0, depth_pitch: 0 }]);
++        let mut ext = vk::ExternalMemoryImageCreateInfo::default();
++        let mut mod_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
++        let info = explicit_info(base, &plan, handle, &planes, &mut ext, &mut mod_ci);
++        // SAFETY: modifier image support was confirmed by `laid_extent` above.
++        if let Ok(image) = unsafe { core.device.create_image(&info, None) } {
++            // SAFETY: image uses `DRM_FORMAT_MODIFIER_EXT` with one memory plane.
++            let laid = unsafe { core.device.get_image_subresource_layout(image, plane) };
++            // SAFETY: unbound probe image destroyed immediately.
++            unsafe { core.device.destroy_image(image, None) };
++            if laid.offset == 0 && laid.row_pitch == candidate {
++                return Some(candidate);
++            }
++        }
++    }
++    None
++}
++
 +fn height_one_explicit_pitches(bytes_per_row: u64) -> impl Iterator<Item = u64> {
 +    const ALIGNS: [u64; 4] = [64, 128, 256, 512];
 +    let mut last = bytes_per_row;
@@ -120,7 +183,7 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
      let asked = explicit_planes(bind);
      if let Bind::InPlace {
          explicit: Explicit::DmaBuf(_),
-@@ -6972,20 +7031,22 @@ unsafe fn explicit_image(
+@@ -7018,20 +7125,22 @@
      // SAFETY: the caller's contract.
      let made = unsafe { core.device.create_image(info, None) };
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -130,9 +193,10 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
              // SAFETY: nothing else holds the image, which is bound to nothing.
              unsafe { core.device.destroy_image(image, None) };
 -            Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)
-+            (Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT), true)
-         }
+-        }
 -        made => made,
++            (Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT), true)
++        }
 +        made => (made, false),
      };
 +    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
@@ -141,14 +205,15 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
          Ok(image) => image,
          Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) => {
 -            return unfit(PlaneLayoutCause::Refused);
-+            return Err((Unmade::Unfit(OverCause::PlaneLayout(PlaneLayoutCause::Refused)), !simulated_refusal));
-         }
+-        }
 -        Err(result) => return Err(Error::vulkan("vkCreateImage")(result).into()),
++            return Err((Unmade::Unfit(OverCause::PlaneLayout(PlaneLayoutCause::Refused)), !simulated_refusal));
++        }
 +        Err(result) => return Err((Error::vulkan("vkCreateImage")(result).into(), false)),
      };
      let plane = vk::ImageSubresource {
          aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
-@@ -7626,27 +7687,25 @@ impl Made {
+@@ -7672,27 +7781,25 @@
              }
          }
          let mut external = vk::ExternalMemoryImageCreateInfo::default();
@@ -190,10 +255,11 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
          };
          let created = crate::host_time() - started;
          self.image = Some(image);
-@@ -13679,4 +13738,18 @@ mod explicit_in_block_tests {
+@@ -13725,4 +13832,18 @@
          assert!(shared_dmabuf_feature(true) == vk::ExternalMemoryFeatureFlags::IMPORTABLE);
          assert!(shared_dmabuf_feature(false) == vk::ExternalMemoryFeatureFlags::EXPORTABLE);
      }
+-}
 +
 +    #[test]
 +    fn height_one_explicit_pitches_rounds_up_without_duplicates_or_overflow() {
@@ -208,4 +274,18 @@ index 48b90e3918550b6bbdab5e5dee9e66155995a0da..cd7c5e37940c01e9ce45b06070150d9e
 +        assert_eq!(p(512), Vec::<u64>::new());
 +        assert_eq!(p(u64::MAX), Vec::<u64>::new());
 +    }
- }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2723;
++pub const RUNTIME_VERSION: u32 = 2724;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.45.0
