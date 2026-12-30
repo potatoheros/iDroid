@@ -60,7 +60,7 @@ jobs:
           git config user.email "potatoheros@users.noreply.github.com"
           git add -A
           git commit -m "Declare escaped non-coherent Shared pool blocks to rt for Coherence" \
-            -m "When a pooled Shared block requires explicit Coherence cache maintenance (rt::Block::needs_coherence()), register it in EscapedImport tracking when KnownBlocks::know() records it and wire entry.listed for RGFX_CMD_HEAP_CREATE so address-only GPU accesses declare the block with declare_read_block or use_heap." \
+            -m "When a pooled Shared block requires explicit Coherence cache maintenance (rt::Block::needs_coherence()), register it in EscapedImport tracking when KnownBlocks::know() records it; RGFX_CMD_HEAP_CREATE already routes through heap_made()'s entry.listed wiring so address-only GPU accesses declare the block with declare_read_block or use_heap." \
             -m "Update RvgGraphicsPoolAddFdFn docs in reims-vgpu-c/src/graphics.rs and regenerate reims_vgpu.h with cbindgen." \
             -m "Add an on-device regression test covering plain blits, address-only reads with CPU-to-GPU readback, address-only writes (including unbound pooled-block write visibility on CPU mapping when placed in place), and clean drop after forgetting the block." \
             -m "Upstream-Status: Pending" \
@@ -130,7 +130,7 @@ jobs:
             -m "- Drop Laid::SharedDmaBuf (Patch 2) per 120 Hz Mali-G925 findings; rely on #5405 for Shared pool textures." \
             -m "- Reconcile with #5732 (preserve coherent-export Coherence skip via is_coherent_dmabuf() while keeping Coherence active for non-coherent dma-heap imports; use cmd_pipeline_barrier2, submit_infos, ProbeSync, and pass_barriers::WRITES)." \
             -m "- Reserve host-memory budget before allocating dma-heap pages inside allocate_retried (classifying ENOMEM for reclamation retry)." \
-            -m "- Register escaped non-coherent Shared pool blocks in reims-vgpu EscapedImport tracking and RGFX_CMD_HEAP_CREATE; verify unbound pooled-block write visibility in test." \
+            -m "- Register escaped non-coherent Shared pool blocks in reims-vgpu EscapedImport tracking (RGFX_CMD_HEAP_CREATE already wires entry.listed via heap_made()); verify unbound pooled-block write visibility in test." \
             -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
           python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --base "$BASE_SHA" --head HEAD | tee "$RUNNER_TEMP/hygiene_branch.txt"
           python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --patches-only | tee "$RUNNER_TEMP/hygiene_patches.txt"
