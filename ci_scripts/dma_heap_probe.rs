@@ -48,7 +48,10 @@ pub(crate) fn classify_dma_heap_alloc_error(err: std::io::Error) -> Error {
             result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
         }
     } else {
-        Error::Fd(err)
+        Error::Vulkan {
+            call: "dma_heap_alloc",
+            result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+        }
     }
 }
 
@@ -497,7 +500,13 @@ mod shared_dmabuf_tests {
             ));
         }
         let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(matches!(classify_dma_heap_alloc_error(other), Error::Fd(_)));
+        assert!(matches!(
+            classify_dma_heap_alloc_error(other),
+            Error::Vulkan {
+                result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+                ..
+            }
+        ));
     }
 
     #[test]
