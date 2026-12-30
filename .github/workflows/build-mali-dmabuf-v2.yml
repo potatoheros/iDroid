@@ -80,7 +80,7 @@ jobs:
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
       - name: Run metal2vulkan-runtime tests and checks
         run: |
-          set -eu
+          set -euo pipefail
           cd "$PR_TREE/work/src/metal2vulkan"
           rustup toolchain install
           rustup target add aarch64-linux-android
@@ -115,7 +115,7 @@ jobs:
           done
       - name: Commit clean PR branch and verify hygiene
         run: |
-          set -eu
+          set -euo pipefail
           cd "$PR_TREE"
           git status --short
           test "$(git status --short | wc -l)" -eq 4
@@ -135,10 +135,6 @@ jobs:
             -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
           python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --base "$BASE_SHA" --head HEAD | tee "$RUNNER_TEMP/hygiene_branch.txt"
           python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --patches-only | tee "$RUNNER_TEMP/hygiene_patches.txt"
-          if [ "${{ inputs.publish_pr_branch }}" = "true" ]; then
-            git push --force origin HEAD:refs/heads/mali-shared-dmabuf-v2
-            echo "Published mali-shared-dmabuf-v2 at $(git rev-parse HEAD)"
-          fi
       - name: Collect verified artifacts
         run: |
           set -eu
@@ -153,8 +149,17 @@ jobs:
           cp "$RUNNER_TEMP/hygiene_branch.txt" "$OUT/"
           cp "$RUNNER_TEMP/hygiene_patches.txt" "$OUT/"
           echo "BASE_SHA=$BASE_SHA" > "$OUT/meta.txt"
+          echo "COMMIT_SHA=$(git -C "$PR_TREE" rev-parse HEAD)" >> "$OUT/meta.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: mali-dmabuf-v2-gpu-lib
           path: out_v5_artifacts/*
           retention-days: 7
+      - name: Publish clean PR branch (best effort; GITHUB_TOKEN lacks workflows scope if upstream changed workflows)
+        if: ${{ inputs.publish_pr_branch == true }}
+        continue-on-error: true
+        run: |
+          set -eu
+          cd "$PR_TREE"
+          git push --force origin HEAD:refs/heads/mali-shared-dmabuf-v2
+          echo "Published mali-shared-dmabuf-v2 at $(git rev-parse HEAD)"
