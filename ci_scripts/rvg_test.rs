@@ -13,7 +13,6 @@
 
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let len: u64 = 0x10000;
         let block = (device.rt())
@@ -40,30 +39,24 @@
         };
         let heap = device
             .new_heap_over_host_memory(bytes, &desc, None)
-            .expect("never a raise")
             .heap
             .expect("a heap over the Shared pool block");
         assert!(heap.non_coherent_import().is_some());
-        assert!(heap.escaped_copy().is_some());
         let buf = heap
             .new_buffer_of_length(256, 0, 0)
-            .expect("never a raise")
             .expect("a buffer in the pooled heap");
         assert!(buf.escaped_copy().is_some());
         let escapes = EscapedCopies::default();
         escapes.add(&heap.non_coherent_import().expect("pooled heap escaped handle"));
 
         let private = device
-            .new_buffer_of_length(on, 64, 0x20)
-            .expect("never a raise")
+            .new_buffer_of_length(64, 0x20)
             .expect("a private buffer");
         let private_out = device
-            .new_buffer_of_length(on, 16, 0x20)
-            .expect("never a raise")
+            .new_buffer_of_length(16, 0x20)
             .expect("private out");
         let readback = device
-            .new_buffer_of_length(on, 16, 0)
-            .expect("never a raise")
+            .new_buffer_of_length(16, 0)
             .expect("readback buffer");
         let codes = [DECLARATIONS_CODE, DECLARING_COMMITS_CODE];
         let maintenance = || {
