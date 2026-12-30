@@ -210,8 +210,10 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
                     let v_hi = unsafe { vptr.cast::<u8>().add(SUB_OFF as usize).cast::<u32>() };
                     for i in 0..SUB_WORDS {
                         unsafe {
-                            std::ptr::write_volatile(m_lo.add(i), PAT_LO + i as u32);
-                            std::ptr::write_volatile(m_hi.add(i), PAT_HI + i as u32);
+                            std::sync::atomic::AtomicU32::from_ptr(m_lo.add(i))
+                                .store(PAT_LO + i as u32, std::sync::atomic::Ordering::SeqCst);
+                            std::sync::atomic::AtomicU32::from_ptr(m_hi.add(i))
+                                .store(PAT_HI + i as u32, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
                     let ranges = [
@@ -284,15 +286,27 @@ unsafe fn probe_dma_heap_gpu_roundtrip(
                                     let ok = sinval
                                         && inval
                                         && (0..SUB_WORDS).all(|i| unsafe {
-                                            std::ptr::read_volatile(sptr.cast::<u32>().add(i))
+                                            use std::sync::atomic::{AtomicU32, Ordering};
+                                            AtomicU32::from_ptr(sptr.cast::<u32>().add(i))
+                                                .load(Ordering::SeqCst)
                                                 == PAT_LO + i as u32
-                                                && std::ptr::read_volatile(
+                                                && AtomicU32::from_ptr(
                                                     sptr.cast::<u32>().add(SUB_WORDS + i),
-                                                ) == PAT_HI + i as u32
-                                                && std::ptr::read_volatile(m_lo.add(i)) == FILL_LO
-                                                && std::ptr::read_volatile(m_hi.add(i)) == FILL_HI
-                                                && std::ptr::read_volatile(v_lo.add(i)) == FILL_LO
-                                                && std::ptr::read_volatile(v_hi.add(i)) == FILL_HI
+                                                )
+                                                .load(Ordering::SeqCst)
+                                                    == PAT_HI + i as u32
+                                                && AtomicU32::from_ptr(m_lo.add(i))
+                                                    .load(Ordering::SeqCst)
+                                                    == FILL_LO
+                                                && AtomicU32::from_ptr(m_hi.add(i))
+                                                    .load(Ordering::SeqCst)
+                                                    == FILL_HI
+                                                && AtomicU32::from_ptr(v_lo.add(i))
+                                                    .load(Ordering::SeqCst)
+                                                    == FILL_LO
+                                                && AtomicU32::from_ptr(v_hi.add(i))
+                                                    .load(Ordering::SeqCst)
+                                                    == FILL_HI
                                         });
                                     sync = ProbeSync::Done(ok);
                                 }
