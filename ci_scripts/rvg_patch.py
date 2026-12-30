@@ -97,14 +97,18 @@ def _patch_heap_rs(text: str) -> str:
         "    /// `None` for any other.",
         "heap.rs:field_doc",
     )
-    return replace_once(
-        text,
+    old_new = (
+        "    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool\n"
+        "    /// block (`super::copied::EscapedImport`) it lies over, where it lies over one."
+    )
+    for old in (
         "    /// The copy of host pages (`super::copied`) or direct non-coherent host-pointer import\n"
         "    /// (`super::copied::EscapedImport`) it lies over, where it lies over one.",
-        "    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool\n"
-        "    /// block (`super::copied::EscapedImport`) it lies over, where it lies over one.",
-        "heap.rs:escaped_copy_doc",
-    )
+        "    /// The copy of host pages it lies over (`super::copied`), where it lies over one.",
+    ):
+        if old in text:
+            return replace_once(text, old, old_new, "heap.rs:escaped_copy_doc")
+    return text
 
 
 def _patch_decode_mod_rs(text: str) -> str:
