@@ -1,0 +1,159 @@
+name: Build Mali DMA-BUF v2 GPU Lib
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_pr_branch:
+        description: "Commit clean rebased 2-patch stack on top of tiann/iDroid:main and push mali-shared-dmabuf-v2"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  P1_M2V: Runtime-import-Android-dma-heap-for-Shared-pool.patch
+  P1_RVG: Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Android NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Materialize latest tiann/iDroid main and apply edits
+        run: |
+          set -eu
+          git fetch https://github.com/tiann/iDroid.git main
+          BASE_SHA=$(git rev-parse FETCH_HEAD)
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          echo "Upstream tiann/iDroid main: $BASE_SHA"
+          PR_TREE="$RUNNER_TEMP/idroid-pr-v2"
+          rm -rf "$PR_TREE"
+          git worktree add --detach "$PR_TREE" "$BASE_SHA"
+          echo "PR_TREE=$PR_TREE" >> "$GITHUB_ENV"
+          cd "$PR_TREE"
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          python3 "$GITHUB_WORKSPACE/ci_scripts/apply_all.py" \
+            "$PR_TREE/work/src/metal2vulkan" \
+            "$PR_TREE/work/src/reims-vgpu"
+      - name: Regenerate reims_vgpu.h and commit inner patches
+        run: |
+          set -eu
+          cd "$PR_TREE/work/src/reims-vgpu"
+          rustup toolchain install
+          cargo xtask header
+          cargo xtask header --check
+          git config user.name "potatoheros"
+          git config user.email "potatoheros@users.noreply.github.com"
+          git add -A
+          git commit -m "Declare escaped non-coherent Shared pool blocks to rt for Coherence" \
+            -m "When a pooled Shared block requires explicit Coherence cache maintenance (rt::Block::needs_coherence()), register it in EscapedImport tracking when KnownBlocks::know() records it and wire entry.listed for RGFX_CMD_HEAP_CREATE so address-only GPU accesses declare the block with declare_read_block or use_heap." \
+            -m "Update RvgGraphicsPoolAddFdFn docs in reims-vgpu-c/src/graphics.rs and regenerate reims_vgpu.h with cbindgen." \
+            -m "Add an on-device regression test covering plain blits, address-only reads with CPU-to-GPU readback, address-only writes (including unbound pooled-block write visibility on CPU mapping when placed in place), and clean drop after forgetting the block." \
+            -m "Upstream-Status: Pending" \
+            -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
+          cd "$PR_TREE/work/src/metal2vulkan"
+          git config user.name "potatoheros"
+          git config user.email "potatoheros@users.noreply.github.com"
+          git add -A
+          git commit -m "Runtime: import Android dma-heap for Shared pool" \
+            -m "On aarch64 Android drivers that advertise non-dedicated DMA_BUF_EXT import without coherent export support, allocate Shared pool blocks from /dev/dma_heap/system and import them into the probed Shared memory type after verifying bidirectional GPU visibility through a guest-style mmap alias via cmd_pipeline_barrier2 and submit_infos." \
+            -m "Preserve #5732's coherent-export fast path by separating is_exported_dmabuf() (external image binding refusal for both Export and DmaHeapImport) from is_coherent_dmabuf() (skip Coherence only when HOST_COHERENT). Reserve host-memory budget via charge_host before allocating dma-heap pages inside allocate_retried (classifying ENOMEM as ERROR_OUT_OF_HOST_MEMORY), guard failed-import fd cleanup with crate::import::identity(), expose Block::needs_coherence(), and advance RUNTIME_VERSION to 2751." \
+            -m "Upstream-Status: Pending" \
+            -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
+          cd "$PR_TREE"
+          scripts/gpu-sources.sh save metal2vulkan reims-vgpu
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+      - name: Run metal2vulkan-runtime tests and checks
+        run: |
+          set -eu
+          cd "$PR_TREE/work/src/metal2vulkan"
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          cargo test -p metal2vulkan-runtime --lib | tee "$RUNNER_TEMP/m2v_lib_tests.txt"
+          cargo check --target aarch64-linux-android -p metal2vulkan-runtime
+          cargo check -p metal2vulkan-runtime --tests
+      - name: Run reims-vgpu checks
+        run: |
+          set -eu
+          sudo apt-get update -qq && sudo apt-get install -y -qq \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev \
+            libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev >/dev/null
+          cd "$PR_TREE/work/src/reims-vgpu"
+          rustup target add aarch64-linux-android
+          cargo xtask header --check
+          cargo check -p reims-vgpu-vulkan --tests
+          cargo check -p reims-vgpu --tests --features testkit
+      - name: Build Android arm64 libreims_vgpu.so and verify symbols
+        run: |
+          set -eu
+          cd "$PR_TREE"
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          NM=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-nm)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so
+          ls -lh build/gpu/dist/lib/libreims_vgpu.so
+          for sym in probe_dma_heap_gpu_roundtrip needs_coherence close_unimported_fd keep_import allocate_dma_heap_shared; do
+            ("$NM" -D build/gpu/dist/lib/libreims_vgpu.so; strings build/gpu/dist/lib/libreims_vgpu.so) | grep -q "$sym"
+            echo "Verified symbol: $sym"
+          done
+      - name: Commit clean PR branch and verify hygiene
+        run: |
+          set -eu
+          cd "$PR_TREE"
+          git status --short
+          test "$(git status --short | wc -l)" -eq 4
+          git config user.name "potatoheros"
+          git config user.email "potatoheros@users.noreply.github.com"
+          git add \
+            "gpu/patches/metal2vulkan/$P1_M2V" \
+            "gpu/patches/metal2vulkan/series" \
+            "gpu/patches/reims-vgpu/$P1_RVG" \
+            "gpu/patches/reims-vgpu/series"
+          git commit -m "gpu: import Android dma-heap Shared pool for import-only drivers" \
+            -m "Clean split and rebase of #5383 onto tiann/iDroid main ($BASE_SHA):" \
+            -m "- Drop Laid::SharedDmaBuf (Patch 2) per 120 Hz Mali-G925 findings; rely on #5405 for Shared pool textures." \
+            -m "- Reconcile with #5732 (preserve coherent-export Coherence skip via is_coherent_dmabuf() while keeping Coherence active for non-coherent dma-heap imports; use cmd_pipeline_barrier2, submit_infos, ProbeSync, and pass_barriers::WRITES)." \
+            -m "- Reserve host-memory budget before allocating dma-heap pages inside allocate_retried (classifying ENOMEM for reclamation retry)." \
+            -m "- Register escaped non-coherent Shared pool blocks in reims-vgpu EscapedImport tracking and RGFX_CMD_HEAP_CREATE; verify unbound pooled-block write visibility in test." \
+            -m "Signed-off-by: potatoheros <potatoheros@users.noreply.github.com>"
+          python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --base "$BASE_SHA" --head HEAD | tee "$RUNNER_TEMP/hygiene_branch.txt"
+          python3 scripts/check-pr-hygiene.py --repo "$PR_TREE" --patches-only | tee "$RUNNER_TEMP/hygiene_patches.txt"
+          if [ "${{ inputs.publish_pr_branch }}" = "true" ]; then
+            git push --force origin HEAD:refs/heads/mali-shared-dmabuf-v2
+            echo "Published mali-shared-dmabuf-v2 at $(git rev-parse HEAD)"
+          fi
+      - name: Collect verified artifacts
+        run: |
+          set -eu
+          OUT="$GITHUB_WORKSPACE/out_v5_artifacts"
+          rm -rf "$OUT" && mkdir -p "$OUT"
+          cp "$PR_TREE/build/gpu/dist/lib/libreims_vgpu.so" "$OUT/"
+          cp "$PR_TREE/gpu/patches/metal2vulkan/$P1_M2V" "$OUT/"
+          cp "$PR_TREE/gpu/patches/metal2vulkan/series" "$OUT/metal2vulkan.series"
+          cp "$PR_TREE/gpu/patches/reims-vgpu/$P1_RVG" "$OUT/"
+          cp "$PR_TREE/gpu/patches/reims-vgpu/series" "$OUT/reims-vgpu.series"
+          cp "$RUNNER_TEMP/m2v_lib_tests.txt" "$OUT/"
+          cp "$RUNNER_TEMP/hygiene_branch.txt" "$OUT/"
+          cp "$RUNNER_TEMP/hygiene_patches.txt" "$OUT/"
+          echo "BASE_SHA=$BASE_SHA" > "$OUT/meta.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mali-dmabuf-v2-gpu-lib
+          path: out_v5_artifacts/*
+          retention-days: 7
