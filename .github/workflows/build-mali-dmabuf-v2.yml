@@ -54,6 +54,7 @@ jobs:
           set -eu
           cd "$PR_TREE/work/src/reims-vgpu"
           rustup toolchain install
+          which cbindgen >/dev/null 2>&1 || cargo install --locked cbindgen --version 0.29.4
           cargo xtask header
           cargo xtask header --check
           git config user.name "potatoheros"
