@@ -84,8 +84,18 @@ def apply_simple(m2v_root: Path) -> None:
     patch_file(rt / "block.rs", _patch_block)
     patch_file(rt / "coherence.rs", _patch_coherence)
     patch_file(rt / "device.rs", _patch_device)
+    patch_file(rt / "import.rs", _patch_import_identity)
     patch_file(rt / "tests/pass_barriers.rs", _patch_pass_barriers)
     patch_file(m2v_root / "crates/metal2vulkan/src/cache/mod.rs", _patch_runtime_version)
+
+
+def _patch_import_identity(text: str) -> str:
+    return replace_once(
+        text,
+        "fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino_t)> {",
+        "pub(crate) fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino_t)> {",
+        "import.rs:pub_crate_identity",
+    )
 
 
 def _patch_device(text: str) -> str:
