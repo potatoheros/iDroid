@@ -111,26 +111,6 @@ def _patch_heap_rs(text: str) -> str:
     return text
 
 
-def _patch_decode_mod_rs(text: str) -> str:
-    old = """                    Some(heap) => {
-                        let live = self.made_as(kind, pin, heap.gpu_address());
-                        self.store(m.obj_id, Entry::of(ObjHandle::Heap(heap)).counted(live));
-                        Ok(Ok(()))
-                    }"""
-    new = """                    Some(heap) => {
-                        let live = self.made_as(kind, pin, heap.gpu_address());
-                        let listed = heap.non_coherent_import().map(|imp| {
-                            let context = self.context_made(context_of(m.obj_id));
-                            escape::Listed::new(&context.escapes, imp)
-                        });
-                        let mut entry = Entry::of(ObjHandle::Heap(heap)).counted(live);
-                        entry.listed = listed;
-                        self.store(m.obj_id, entry);
-                        Ok(Ok(()))
-                    }"""
-    return replace_once(text, old, new, "graphics/decode/mod.rs")
-
-
 def _patch_buffer_rs(text: str, test_rs: str) -> str:
     text = replace_once(
         text,
@@ -157,14 +137,6 @@ def _patch_buffer_rs(text: str, test_rs: str) -> str:
     )
     text = replace_once(
         text,
-        "/// `escaped_import` where it lies over a direct non-coherent host-pointer import, running\n"
-        "/// `deallocator` as it goes where given.",
-        "/// `escaped_import` where it lies over a non-coherent host-pointer import or Shared pool block,\n"
-        "/// running `deallocator` as it goes where given.",
-        "buffer.rs:buffer_of_doc",
-    )
-    text = replace_once(
-        text,
         "    /// The copy of host pages (`super::copied`) or direct non-coherent host-pointer import\n"
         "    /// (`super::copied::EscapedImport`) it lies over, where it lies over one.",
         "    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool\n"
@@ -182,5 +154,4 @@ def apply_rvg(rvg_root: Path, test_rs: str) -> None:
     patch_file(rvg_root / "crates/reims-vgpu-vulkan/src/core/platform/resource.rs", _patch_resource_rs)
     patch_file(rvg_root / "crates/reims-vgpu-vulkan/src/rt_platform/copied.rs", _patch_copied_rs)
     patch_file(rvg_root / "crates/reims-vgpu-vulkan/src/rt_platform/heap.rs", _patch_heap_rs)
-    patch_file(rvg_root / "crates/reims-vgpu/src/graphics/decode/mod.rs", _patch_decode_mod_rs)
     patch_file(rvg_root / "crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs", lambda t: _patch_buffer_rs(t, test_rs))
