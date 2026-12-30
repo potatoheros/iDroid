@@ -41,7 +41,7 @@ unsafe fn allocate_dma_heap_shared(
             Ok(dup) => dup,
             Err(error) => {
                 core.counters.fall_by(Gauge::HostBytes, bytes);
-                return Err(Error::Fd(error));
+                return Err(crate::export::classify_dma_heap_alloc_error(error));
             }
         };
         let identity = crate::import::identity(dup.as_raw_fd());
